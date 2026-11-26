@@ -11,6 +11,7 @@ import type { IconName } from '../ui/icons.ts';
 import type { Fx } from './fx.ts';
 import type { Crowd } from './crowd.ts';
 import type { Kiosk } from './stadium.ts';
+import { lineupSpot, sideStandPost, endStandPost, roomPost, standWork, type Lineup } from './lineup.ts';
 
 // A staffer's look follows their first specialty; no specialty yet = generic coveralls.
 export type Spec = XpKind | 'generic';
@@ -27,27 +28,13 @@ export const LOOK: Record<Spec, { color: number; icon: IconName }> = {
 
 export const figureScale = (lv: number) => 1.6 + 0.06 * (lv - 1);
 
-const WORK_OFFSET = 2.5; // a staffer fixing a stand stands this far toward the field, clear of whoever is posted there
 // A stand post sits inside the kiosk and the room post inside the staff room, where the counter, the kiosk's
-// camera-facing sign or the building would hide the figure. Render only: posted staff there are drawn behind the
+// camera-facing sign or the building would hide the figure. Render only: posted staff there are drawn outward of the
 // counter (side stands), at the counter end away from the queue (end stands, whose back faces the camera or is
-// hidden), or beside the staff room (its door faces away from the camera). Several staff at one post line up
-// SPREAD apart.
-const BEHIND_COUNTER = 3.2;
-const COUNTER_END = 5;
-const ROOM_SIDE = { x: 10, z: -1 }; // east of the staff-room building, from the room post
-const SPREAD = 2.6;
+// hidden), or beside the staff room (its door faces away from the camera). Several staff at one spot line up
+// left-right on screen (see lineup.ts); workers at one stand each keep their own spot on the field side.
 const APPROACH = 8; // offsets ease in over the last stretch of a run or move
 
-interface PostSpot {
-  x: number; // post center
-  z: number;
-  ax: number; // anchor offset from the center
-  az: number;
-  dx: number; // line-up direction
-  dz: number;
-  oneSided: boolean;
-}
 const OUTLINE_PX = 2;
 const SKINS = [C.skinA, C.skinB];
 
@@ -124,6 +111,8 @@ interface Fig {
   ox: number; // eased render offset from the sim position
   oz: number;
   placed: boolean; // false until the first update: the offset snaps instead of sliding in at load
+  workFid: number | null; // the stand this staffer is running to or working at
+  workSlot: number; // their spot among the workers there, kept until they leave (-1: none yet)
   noteAcc: number;
   puffAcc: number;
   dropAcc: number;
@@ -150,7 +139,8 @@ export class StaffViz {
   private trailMat = new THREE.MeshBasicMaterial({ color: C.cream, transparent: true, opacity: 0.85 });
   private orbitMat = toon(0xffffff, { vertexColors: true });
   private bodyMat = toon(0xffffff, { vertexColors: true });
-  private postSpot = new Map<string, PostSpot>();
+  private postSpot = new Map<string, { x: number; z: number; l: Lineup }>(); // post centre and its lineup
+  private workSpot = new Map<number, Lineup>(); // by facility id
 
   constructor(sim: Sim, root: THREE.Object3D, deps: StaffVizDeps) {
     this.sim = sim;
@@ -158,16 +148,15 @@ export class StaffViz {
     this.deps = deps;
     for (const p of POSTS) {
       if (p.kind === 'room') {
-        this.postSpot.set(p.id, { x: p.x, z: p.z, ax: ROOM_SIDE.x, az: ROOM_SIDE.z, dx: 1, dz: 0, oneSided: true });
+        this.postSpot.set(p.id, { x: p.x, z: p.z, l: roomPost() });
       } else if (p.kind === 'stand') {
         const k = deps.kiosks.find((q) => Math.abs(q.pos.x - p.x) < 0.01 && Math.abs(q.pos.z - p.z) < 0.01);
         if (!k) continue;
-        const side = Math.abs(k.vDir.x) > 0.5; // west/east stands: outward is sideways on screen
-        this.postSpot.set(p.id, side
-          ? { x: p.x, z: p.z, ax: k.vDir.x * BEHIND_COUNTER, az: k.vDir.z * BEHIND_COUNTER, dx: k.uDir.x, dz: k.uDir.z, oneSided: false }
-          : { x: p.x, z: p.z, ax: -k.uDir.x * COUNTER_END, az: -k.uDir.z * COUNTER_END, dx: -k.uDir.x, dz: -k.uDir.z, oneSided: true });
+        const side = Math.abs(k.vDir.x) > 0.5; // west/east stands: outward is left-right on screen
+        this.postSpot.set(p.id, { x: p.x, z: p.z, l: side ? sideStandPost(k.vDir, k.uDir) : endStandPost(k.uDir) });
       }
     }
+    for (const k of deps.kiosks) this.workSpot.set(k.id, standWork(k.vDir, k.uDir, Math.abs(k.vDir.x) > 0.5));
     for (const s of sim.staff) {
       const g = new THREE.Group();
       const look = figureGeo(primarySpecialty(s), SKINS[s.id % SKINS.length]);
@@ -195,7 +184,7 @@ export class StaffViz {
       root.add(orbit);
       this.figs.push({
         g, body, hull, hullMat, base, trails, orbit,
-        landT: 0, popT: 0, shakeT: 0, ox: 0, oz: 0, placed: false, noteAcc: 0, puffAcc: 0, dropAcc: 0,
+        landT: 0, popT: 0, shakeT: 0, ox: 0, oz: 0, placed: false, workFid: null, workSlot: -1, noteAcc: 0, puffAcc: 0, dropAcc: 0,
       });
     }
   }
@@ -256,7 +245,27 @@ export class StaffViz {
     return null;
   }
 
+  // Each staffer running to or working at a stand keeps one spot there until they leave, so a second arrival never
+  // makes the first one shuffle over. Spots free up when their holder leaves.
+  private assignWorkSlots(sim: Sim) {
+    for (let i = 0; i < this.figs.length; i++) {
+      const s = sim.staff[i], f = this.figs[i];
+      const fid = s && (s.state === 'work' || s.state === 'run') ? this.workFacility(sim, s) : null;
+      if (fid !== f.workFid) {
+        f.workFid = fid;
+        f.workSlot = -1;
+      }
+    }
+    for (const f of this.figs) {
+      if (f.workFid == null || f.workSlot >= 0) continue;
+      let k = 0;
+      while (this.figs.some((o) => o !== f && o.workFid === f.workFid && o.workSlot === k)) k++;
+      f.workSlot = k;
+    }
+  }
+
   update(sim: Sim, t: number, dt: number) {
+    this.assignWorkSlots(sim);
     const fx = this.deps.fx;
     const R = Math.random;
     const half = sim.phase === 'half';
@@ -277,12 +286,14 @@ export class StaffViz {
       // at its end; posted in the room = beside the building. Eased in over the last stretch of a run/move.
       let wx = 0, wz = 0;
       if (s.state === 'work' || s.state === 'run') {
-        const fid = this.workFacility(sim, s);
-        const k = fid == null ? undefined : this.deps.kiosks[fid];
-        if (k) {
-          const a = s.state === 'work' ? WORK_OFFSET : WORK_OFFSET * Math.max(0, 1 - dist / APPROACH);
-          wx = -k.vDir.x * a;
-          wz = -k.vDir.z * a;
+        const k = f.workFid == null ? undefined : this.deps.kiosks[f.workFid];
+        const l = f.workFid == null ? undefined : this.workSpot.get(f.workFid);
+        if (k && l) {
+          // the spot is relative to the stand; the sim has the staffer heading for the problem or the stand itself
+          const spot = lineupSpot(l, f.workSlot);
+          const a = s.state === 'work' ? 1 : Math.max(0, 1 - dist / APPROACH);
+          wx = (k.pos.x + spot.x - s.tx) * a;
+          wz = (k.pos.z + spot.z - s.tz) * a;
         }
       } else {
         const ps = this.postSpot.get(s.postId);
@@ -293,10 +304,10 @@ export class StaffViz {
             const o = sim.staff[j];
             if (o.postId === s.postId && (o.state === 'posted' || o.state === 'move')) k++;
           }
-          const lat = (ps.oneSided ? k : (k % 2 ? 1 : -1) * Math.ceil(k / 2)) * SPREAD;
+          const spot = lineupSpot(ps.l, k);
           const a = s.state === 'posted' ? 1 : Math.max(0, 1 - dist / APPROACH);
-          wx = (ps.x + ps.ax + ps.dx * lat - s.tx) * a;
-          wz = (ps.z + ps.az + ps.dz * lat - s.tz) * a;
+          wx = (ps.x + spot.x - s.tx) * a;
+          wz = (ps.z + spot.z - s.tz) * a;
         }
       }
       const ek = f.placed ? Math.min(1, dt * 10) : 1;
