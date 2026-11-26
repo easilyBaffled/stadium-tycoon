@@ -1,0 +1,10 @@
+import puppeteer from 'puppeteer-core';
+const b = await puppeteer.launch({ executablePath: '/usr/bin/google-chrome', headless: 'new', args: ['--no-sandbox','--use-angle=swiftshader','--enable-unsafe-swiftshader'] });
+const p = await b.newPage();
+p.on('console', (m) => console.log('console', m.type(), m.text().slice(0, 300)));
+p.on('pageerror', (e) => console.log('pageerror', e.message));
+await p.setViewport({ width: 375, height: 812 });
+await p.goto('http://localhost:4173/', { waitUntil: 'load' });
+await new Promise((r) => setTimeout(r, 6000));
+console.log('props', await p.evaluate(() => window.__game.props));
+await b.close();

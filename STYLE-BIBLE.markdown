@@ -1,0 +1,12 @@
+# Style bible: Stadium Tycoon (working title)
+
+1. **Direction:** cel-shaded low-poly. This mixes two directions and was the user's call. Shapes follow the low-poly rules, light and outlines follow the cel-shaded rules. **References:** The Wind Waker, Lil Gator Game, Pocket City 2.
+2. **Palette (cap 18 base colors; the toon ramp derives the shadow step):** ink `#1b1a2e`, field `#3fae4a`, field stripe `#4cbf57`, line/cream `#f6f1e4`, seat `#e9dfcc`, concrete `#cfc6d6`, asphalt `#4a4f63`, outside grass `#5a9e58`, sky day `#9fd3ef`, sky night `#1e2350`, home cobalt `#2f6fd6`, away maroon `#a8326e`, water `#6fd0f5`, skin `#e8b08e` / `#8d5a3b`, star gold `#f7d34a`, mood good `#5fd38a`, mood bad `#e8486b`. **Reserved:** trouble orange `#ff7a1a`, used ONLY for trouble (beacons, problem tags, fire). Never in confetti, pyro, team colors or UI accents. The Kenney props keep their own color map.
+3. **Outline:** ink `#1b1a2e`, 2.5 px at 375 px wide, an inverted shell around structures, landmarks, kiosks, staff and props. Fans, particles and the field get no outline.
+4. **Shading:** two-step toon (lit / shadow) with a hard edge between them and flat faceted normals. There's a hard rim light on lit edges. No smooth gradients and no textures except the Kenney color map.
+5. **Camera and orientation:** orthographic, about 55° pitch, fixed, portrait. The field runs top to bottom. No panning during play.
+6. **Grid:** no pixel grid (3D). The concourse uses 12 fixed facility slots under the stands.
+7. **UI font:** Lilita One (vendored with @fontsource). Every on-screen text gets a 2–3 px ink stroke and is at least 14 px, with oversized numerals for score, clock and money.
+8. **UI chrome:** chunky flat panels with 3 px ink borders, diagonal-cut corners and a hard offset ink shadow, all drawn in the canvas. Buttons and staff tokens squash when pressed. No HTML UI, no rounded white cards, no pill buttons.
+9. **Juice (max):** (a) the bowl erupts on a home score: fans squash-jump, team-color shards fly, the screen shakes for 6 frames, hit stop 80 ms. (b) Dropping a staffer: squash on landing, impact stars, the problem breaks into faceted shards. (c) The lights come on in Q3: lighting switches in 3 steps while a bright band sweeps the screen. Extras: speed lines on running staff and toasts that squash in.
+10. **Post effects:** a vignette only, drawn in the on-screen display layer. No bloom, depth of field or grain (performance budget for the phone).

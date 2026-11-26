@@ -1,0 +1,515 @@
+import '@fontsource/lilita-one/latin-400.css';
+import * as THREE from 'three';
+import { GLTFLoader } from 'three/examples/jsm/loaders/GLTFLoader.js';
+import { C, hex, TEAM, RELOCATION_CITIES } from './config.ts';
+import { Sim, botAct, TICK, PROBLEM_TITLE, type SimEvent } from './sim/sim.ts';
+import { SECTIONS, FACILITIES, STAFF_ROOM } from './sim/layout.ts';
+import { buildStadium, groundMat } from './render/stadium.ts';
+import { Crowd } from './render/crowd.ts';
+import { FieldViz } from './render/field.ts';
+import { StaffViz } from './render/staffViz.ts';
+import { Fx } from './render/fx.ts';
+import { toon, addOutline, outlineUniforms, rimUniform } from './render/toon.ts';
+import { Hud, type Screen, type Tag, type DragState } from './ui/hud.ts';
+import { GameAudio } from './audio/audio.ts';
+
+// ---- debug / verification params ----
+const params = new URLSearchParams(location.search);
+const SPEED = Math.max(0.1, Number(params.get('speed') || 1));
+const BOT = params.get('bot'); // "1" plays like a decent human, "lazy" never acts
+const AUTOSTART = params.has('autostart');
+const FORCE_CUT = params.get('shot') === 'drag';
+const SKIP = Number(params.get('skip') || 0); // verification: fast-forward N sim seconds at start
+let seed = Number(params.get('seed') || Math.floor(Math.random() * 1e6));
+
+// ---- renderer ----
+const glCanvas = document.getElementById('gl') as HTMLCanvasElement;
+const hudCanvas = document.getElementById('hud') as HTMLCanvasElement;
+const renderer = new THREE.WebGLRenderer({ canvas: glCanvas, antialias: true, powerPreference: 'high-performance' });
+renderer.outputColorSpace = THREE.SRGBColorSpace;
+renderer.shadowMap.enabled = true;
+renderer.shadowMap.type = THREE.BasicShadowMap;
+
+const scene = new THREE.Scene();
+scene.background = new THREE.Color(C.skyDay);
+
+const PITCH = THREE.MathUtils.degToRad(55);
+const camDir = new THREE.Vector3(0, Math.sin(PITCH), Math.cos(PITCH));
+const camera = new THREE.OrthographicCamera(-60, 60, 90, -80, 1, 900);
+const camBase = camDir.clone().multiplyScalar(320);
+camera.position.copy(camBase);
+camera.lookAt(0, 0, 0);
+const camRight = new THREE.Vector3(1, 0, 0);
+const camUp = new THREE.Vector3(0, Math.cos(PITCH), -Math.sin(PITCH));
+
+const ambient = new THREE.AmbientLight(0x8d92cc, 1.15);
+const sun = new THREE.DirectionalLight(0xfff1dc, 2.3);
+sun.position.set(-70, 130, 80);
+sun.castShadow = true;
+sun.shadow.mapSize.set(1024, 1024);
+const sc = sun.shadow.camera as THREE.OrthographicCamera;
+sc.left = -115; sc.right = 115; sc.top = 115; sc.bottom = -115; sc.near = 10; sc.far = 400;
+sun.shadow.bias = -0.0015;
+scene.add(ambient, sun, sun.target);
+
+const stadium = buildStadium();
+scene.add(stadium.root);
+const crowd = new Crowd(stadium.seats, stadium.kiosks, scene);
+const field = new FieldViz(scene);
+const fx = new Fx(scene, stadium);
+
+let sim = new Sim(seed);
+let staffViz = new StaffViz(sim, scene);
+const hud = new Hud(hudCanvas);
+const audio = new GameAudio();
+
+// ---- Kenney props (CC0): tailgate tents and the moving trucks ----
+// Loaded after the first screen from a lazy chunk; parsed from memory (see props.ts).
+const trucks: THREE.Object3D[] = [];
+void import('./props.ts').then(({ MODELS, COLORMAP_DATA_URL }) => {
+  // An <img>-based texture works under the host's image rules (data:/blob: allowed).
+  const map = new THREE.TextureLoader().load(COLORMAP_DATA_URL);
+  map.colorSpace = THREE.SRGBColorSpace;
+  map.flipY = false;
+  map.magFilter = THREE.NearestFilter;
+  const manager = new THREE.LoadingManager();
+  manager.setURLModifier((u) => (u.endsWith('colormap.png') ? COLORMAP_DATA_URL : u));
+  const loader = new GLTFLoader(manager);
+  const place = (key: string, width: number, cb: (o: THREE.Object3D) => void) => {
+    loader.parse(MODELS[key](), '', (g) => {
+      const o = g.scene;
+      const meshes: THREE.Mesh[] = [];
+      o.traverse((n) => {
+        if ((n as THREE.Mesh).isMesh) meshes.push(n as THREE.Mesh);
+      });
+      // collected first: adding outline children while traversing would recurse forever
+      for (const m of meshes) {
+        m.material = toon(0xffffff, { map });
+        m.castShadow = true;
+        addOutline(m, 2);
+      }
+      const bb = new THREE.Box3().setFromObject(o);
+      o.scale.setScalar(width / Math.max(bb.max.x - bb.min.x, bb.max.z - bb.min.z));
+      cb(o);
+    }, (err) => console.warn('prop parse failed', key, err));
+  };
+  place('tents', 13, (o) => {
+    o.position.set(-36, 0, 92);
+    const o2 = o.clone();
+    o2.position.set(36, 0, 92);
+    o2.rotation.y = Math.PI;
+    scene.add(o, o2);
+  });
+  ['truck-purple', 'truck-red', 'truck-yellow'].forEach((k, i) =>
+    place(k, 12, (o) => {
+      o.position.set(-20 + i * 10, 0, 101);
+      scene.add(o);
+      trucks[i] = o;
+    }),
+  );
+});
+
+// ---- state ----
+let screen: Screen = 'loading';
+let drag: DragState | null = null;
+let cut = 0;
+let shakeT = 0;
+let freezeT = 0;
+let night = 0; // 0 day .. 1 night, stepped
+let lightsStep = -1;
+let lightsTimer = 0;
+let finalDelay = -1;
+let vansT = -1;
+let scoreFlash = 0;
+let animT = 0;
+let acc = 0;
+let tags: Tag[] = [];
+let frames = 0;
+
+// ---- layout ----
+function resize() {
+  const w = window.innerWidth, h = window.innerHeight;
+  const dpr = Math.min(window.devicePixelRatio || 1, 2);
+  renderer.setPixelRatio(dpr);
+  renderer.setSize(w, h, false);
+  hud.resize(w, h, dpr);
+  outlineUniforms.uResolution.value.set(w, h);
+  // fit the stadium between the HUD's top block and the staff bench
+  const availTop = hud.topBottom + 2;
+  const availBot = hud.benchTop + 6;
+  const ext = { l: -59, r: 59, b: -79, t: 92 };
+  const ppw = Math.min(w / (ext.r - ext.l), (availBot - availTop) / (ext.t - ext.b));
+  const sy = (availTop + availBot) / 2;
+  const cyv = (ext.t + ext.b) / 2;
+  camera.left = -w / 2 / ppw;
+  camera.right = w / 2 / ppw;
+  camera.top = cyv + sy / ppw;
+  camera.bottom = cyv - (h - sy) / ppw;
+  camera.updateProjectionMatrix();
+}
+window.addEventListener('resize', resize);
+resize();
+
+// ---- scoreboard screen ----
+function drawScoreboard() {
+  const { canvas, tex } = stadium.scoreboard;
+  const c = canvas.getContext('2d')!;
+  c.fillStyle = hex(C.skyNight);
+  c.fillRect(0, 0, 512, 192);
+  c.font = '44px "Lilita One"';
+  c.textBaseline = 'middle';
+  if (scoreFlash > 0 && Math.sin(animT * 14) > -0.3) {
+    c.textAlign = 'center';
+    c.fillStyle = hex(C.gold);
+    c.font = '76px "Lilita One"';
+    c.fillText('TOUCHDOWN!', 256, 100);
+  } else if (screen === 'title' || sim.phase === 'pregame') {
+    c.textAlign = 'center';
+    c.fillStyle = hex(C.cream);
+    c.font = '58px "Lilita One"';
+    c.fillText('WELCOME', 256, 66);
+    c.fillStyle = hex(C.gold);
+    c.fillText('POSSUM FANS', 256, 132);
+  } else {
+    c.textAlign = 'left';
+    c.fillStyle = hex(C.water);
+    c.fillText(TEAM.home.name, 24, 52);
+    c.fillStyle = hex(0xe57aa8);
+    c.fillText(TEAM.away.name, 24, 136);
+    c.textAlign = 'right';
+    c.fillStyle = hex(C.cream);
+    c.font = '64px "Lilita One"';
+    c.fillText(String(sim.score.home), 488, 52);
+    c.fillText(String(sim.score.away), 488, 136);
+  }
+  tex.needsUpdate = true;
+}
+
+// ---- lighting ----
+const dayLook = { bg: new THREE.Color(C.skyDay), amb: new THREE.Color(0x8d92cc), ambI: 1.15, sun: new THREE.Color(0xfff1dc), sunI: 2.3, sunPos: new THREE.Vector3(-70, 130, 80), lamp: new THREE.Color(C.concrete) };
+const nightLook = { bg: new THREE.Color(C.skyNight), amb: new THREE.Color(0x3a3f86), ambI: 0.85, sun: new THREE.Color(0xf4f3ff), sunI: 2.7, sunPos: new THREE.Vector3(10, 160, 30), lamp: new THREE.Color(0xfffbe8) };
+const groundNight = new THREE.Color(0x353a6e);
+const white = new THREE.Color(0xffffff);
+function applyLight(k: number) {
+  (scene.background as THREE.Color).copy(dayLook.bg).lerp(nightLook.bg, k);
+  ambient.color.copy(dayLook.amb).lerp(nightLook.amb, k);
+  ambient.intensity = dayLook.ambI + (nightLook.ambI - dayLook.ambI) * k;
+  sun.color.copy(dayLook.sun).lerp(nightLook.sun, k);
+  sun.intensity = dayLook.sunI + (nightLook.sunI - dayLook.sunI) * k;
+  sun.position.copy(dayLook.sunPos).lerp(nightLook.sunPos, k);
+  stadium.lampMat.color.copy(dayLook.lamp).lerp(nightLook.lamp, k);
+  groundMat.color.copy(white).lerp(groundNight, k);
+  rimUniform.value = 0.16 + k * 0.1;
+  document.body.style.background = '#' + (scene.background as THREE.Color).getHexString();
+}
+applyLight(0);
+
+// ---- game flow ----
+function startGame() {
+  screen = 'play';
+  audio.unlock();
+  sim.start();
+  for (let i = 0; i < SKIP / TICK && sim.phase !== 'final' && sim.phase !== 'relocated'; i++) {
+    if (BOT) botAct(sim, BOT === 'lazy');
+    sim.tick(TICK);
+    for (const e of sim.drainEvents()) handle(e);
+  }
+  if (SKIP) hud.clearToasts();
+}
+
+function resetGame() {
+  seed = (seed * 31 + 7) % 1000003;
+  sim = new Sim(seed);
+  for (const f of staffViz.figs) scene.remove(f);
+  staffViz = new StaffViz(sim, scene);
+  night = 0;
+  lightsStep = -1;
+  applyLight(0);
+  finalDelay = -1;
+  vansT = -1;
+  trucks.forEach((t, i) => t && t.position.set(-20 + i * 10, 0, 101));
+  screen = 'play';
+  sim.start();
+}
+
+const worldToScreen = (x: number, y: number, z: number) => {
+  const v = new THREE.Vector3(x, y, z).project(camera);
+  return { x: (v.x * 0.5 + 0.5) * hud.w, y: (-v.y * 0.5 + 0.5) * hud.h };
+};
+
+function sectionOf(fid: number | null) {
+  return fid == null ? '' : SECTIONS[FACILITIES[fid].sectionId].label.replace('SEC ', '');
+}
+
+function handle(e: SimEvent) {
+  switch (e.type) {
+    case 'phase':
+      if (e.phase === 'pregame') hud.toast('GATES OPEN!', C.gold, true, 'FANS ARE POURING IN', 1.8);
+      if (e.phase === 'q1') hud.toast('KICKOFF!', C.cream, true, undefined, 1.4);
+      if (e.phase === 'half') {
+        hud.toast('HALFTIME RUSH!', C.gold, true, 'EVERYBODY NEEDS EVERYTHING', 2.2);
+        audio.march(19);
+      }
+      if (e.phase === 'q3') {
+        lightsStep = 0;
+        lightsTimer = 0;
+        hud.toast('LIGHTS!', C.gold, true, undefined, 1.6);
+      }
+      if (e.phase === 'q4') hud.toast('FOURTH QUARTER', C.home, false);
+      if (e.phase === 'final') {
+        finalDelay = 1.4;
+        hud.toast('FINAL WHISTLE', C.cream, true, undefined, 1.4);
+      }
+      break;
+    case 'score': {
+      const home = e.team === 'home';
+      crowd.erupt(e.team);
+      field.celebrateScore(e.team);
+      fx.eruption(e.team);
+      if (home) {
+        shakeT = e.kind === 'TD' ? 0.22 : 0.12;
+        freezeT = 0.08;
+        scoreFlash = e.kind === 'TD' ? 2.4 : 0;
+        hud.toast(e.kind === 'TD' ? 'TOUCHDOWN!' : 'FIELD GOAL!', C.gold, true, `${TEAM.home.name} SCORE`, 1.9);
+        if (e.kind === 'TD') audio.touchdown();
+        else audio.fieldGoal();
+      } else {
+        hud.toast(`${TEAM.away.name} SCORE`, C.away, true, e.kind === 'TD' ? 'THE CROWD DEFLATES' : 'BOOOO', 1.6);
+        audio.awayScores();
+      }
+      break;
+    }
+    case 'problem': {
+      const p = sim.problems.find((p) => p.id === e.id);
+      const where = p && p.kind === 'cannon' ? `AIMED AT ${SECTIONS[p.sectionId!].label.replace('SEC ', '')}` : `IN ${sectionOf(p?.facilityId ?? null)}`;
+      hud.toast(`${PROBLEM_TITLE[e.kind]} ${where}`, C.trouble, false);
+      if (e.kind === 'geyser' || e.kind === 'foam') audio.glug();
+      else if (e.kind === 'fire') audio.crackle();
+      else if (e.kind === 'gulls') audio.squawk();
+      else if (e.kind === 'cannon') audio.thoomp();
+      audio.alarm();
+      break;
+    }
+    case 'fixed': {
+      fx.fixed(e.kind, e.x, e.z);
+      audio.fixed();
+      const s = worldToScreen(e.x, 12, e.z);
+      hud.pop(e.kind === 'line' ? '+2 MOOD' : '+3 MOOD', s.x, s.y, C.good);
+      if (e.specialist && e.kind !== 'line') hud.pop('PRO!', s.x, s.y - 30, C.gold);
+      break;
+    }
+    case 'arrived': {
+      staffViz.landed(e.staffId);
+      const s = sim.staff[e.staffId];
+      fx.burst(s.x, 3, s.z, [C.gold, C.cream], 12, 16);
+      break;
+    }
+    case 'relocated':
+      screen = 'relocated';
+      hud.city = RELOCATION_CITIES[seed % RELOCATION_CITIES.length];
+      night = 1;
+      applyLight(1);
+      vansT = 0;
+      drag = null;
+      audio.vans();
+      break;
+    case 'final':
+      audio.finalHorn(e.stars);
+      break;
+  }
+}
+
+// ---- input ----
+function pointer(e: PointerEvent) {
+  const r = hudCanvas.getBoundingClientRect();
+  return { x: e.clientX - r.left, y: e.clientY - r.top };
+}
+
+function nearestTag(x: number, y: number): number | null {
+  let best: number | null = null;
+  let bd = 92;
+  for (const t of tags) {
+    if (t.assigned) continue;
+    const d = Math.hypot(t.x - x, t.y - 30 - y);
+    if (d < bd) {
+      bd = d;
+      best = t.id;
+    }
+  }
+  return best;
+}
+
+hudCanvas.addEventListener('pointerdown', (e) => {
+  e.preventDefault();
+  const p = pointer(e);
+  audio.unlock();
+  if (screen === 'title') {
+    if (hud.hitButton(p.x, p.y)) {
+      hud.pressButton();
+      setTimeout(startGame, 160);
+    }
+    return;
+  }
+  if (screen === 'final' || screen === 'relocated') {
+    if (hud.hitButton(p.x, p.y) && (screen === 'relocated' || finalDelay < 0)) {
+      hud.pressButton();
+      setTimeout(resetGame, 160);
+    }
+    return;
+  }
+  if (screen !== 'play') return;
+  if (hud.hitMute(p.x, p.y)) {
+    audio.toggleMute();
+    return;
+  }
+  const id = hud.hitToken(p.x, p.y);
+  if (id != null && sim.canAssign(id)) {
+    drag = { staffId: id, x: p.x, y: p.y, target: null };
+    hud.pressToken(id);
+    audio.pickup();
+    hudCanvas.setPointerCapture(e.pointerId);
+  }
+});
+
+hudCanvas.addEventListener('pointermove', (e) => {
+  if (!drag) return;
+  const p = pointer(e);
+  drag.x = p.x;
+  drag.y = p.y;
+  drag.target = nearestTag(p.x, p.y - 70);
+});
+
+function endDrag() {
+  if (!drag) return;
+  if (drag.target != null && sim.assign(drag.staffId, drag.target)) {
+    audio.drop(true);
+    const s = drag;
+    hud.pop('GO!', s.x, s.y - 90, C.gold);
+  } else {
+    audio.drop(false);
+  }
+  drag = null;
+}
+hudCanvas.addEventListener('pointerup', endDrag);
+hudCanvas.addEventListener('pointercancel', () => (drag = null));
+
+// ---- frame ----
+let last = performance.now();
+let ready = false;
+document.fonts.load('20px "Lilita One"').then(() => {
+  hud.fontReady = true;
+  ready = true;
+  screen = 'title';
+  drawScoreboard();
+  if (AUTOSTART) startGame();
+});
+
+function frame(now: number) {
+  const rdt = Math.min(0.1, (now - last) / 1000);
+  last = now;
+  let dt = rdt;
+  if (freezeT > 0) {
+    freezeT -= rdt;
+    dt = 0;
+  }
+  animT += dt;
+
+  const landscape = window.innerWidth > window.innerHeight * 1.05; // the rotate prompt pauses play
+  if ((screen === 'play' || screen === 'final') && !landscape) {
+    acc += dt * SPEED;
+    let guard = 0;
+    while (acc >= TICK && guard++ < 400) {
+      if (BOT) botAct(sim, BOT === 'lazy');
+      sim.tick(TICK);
+      acc -= TICK;
+      for (const e of sim.drainEvents()) handle(e);
+    }
+  }
+  if (finalDelay >= 0) {
+    finalDelay -= rdt;
+    if (finalDelay < 0) screen = 'final';
+  }
+  if (lightsStep >= 0) {
+    lightsTimer += rdt;
+    const step = Math.min(3, Math.floor(lightsTimer / 0.22) + 1);
+    if (step !== lightsStep) {
+      lightsStep = step;
+      night = step / 3;
+      applyLight(night);
+      audio.lightsOn(step);
+      shakeT = 0.06;
+    }
+    hud.sweep = Math.min(1, lightsTimer / 0.9);
+    if (lightsTimer > 0.9) {
+      lightsStep = -1;
+      hud.sweep = -1;
+    }
+  }
+  scoreFlash = Math.max(0, scoreFlash - rdt);
+
+  // cutaway while dragging
+  const wantCut = drag || FORCE_CUT ? 1 : 0;
+  cut += (wantCut - cut) * Math.min(1, rdt * 14);
+  if (Math.abs(cut - wantCut) < 0.01) cut = wantCut;
+  const op = 1 - 0.84 * cut;
+  const transparent = op < 0.999;
+  if (stadium.bowlMat.transparent !== transparent) {
+    stadium.bowlMat.transparent = transparent;
+    stadium.bowlMat.depthWrite = !transparent;
+    stadium.bowlMat.needsUpdate = true;
+  }
+  stadium.bowlMat.opacity = op;
+  stadium.bowlOutline.visible = cut < 0.05;
+  crowd.setOpacity(1 - 0.85 * cut);
+
+  crowd.update(sim, animT, dt);
+  field.update(sim, animT, dt);
+  staffViz.update(sim, animT, dt);
+  fx.update(sim, animT, dt, cut);
+
+  // vans drive off with the team
+  if (vansT >= 0) {
+    vansT += rdt;
+    trucks.forEach((t, i) => {
+      if (!t) return;
+      // the convoy rumbles across midfield and out of town
+      t.position.set(-95 + ((vansT * 26 + 60 - i * 17) % 200), Math.abs(Math.sin(vansT * 10 + i)) * 0.5, 4 + i * 3);
+      t.rotation.y = Math.PI / 2;
+    });
+  }
+
+  // shake
+  camera.position.copy(camBase);
+  if (shakeT > 0) {
+    shakeT -= rdt;
+    camera.position.addScaledVector(camRight, (Math.random() - 0.5) * 2.4).addScaledVector(camUp, (Math.random() - 0.5) * 2.4);
+  }
+
+  if (Math.floor(animT * 10) % 3 === 0) drawScoreboard();
+
+  // problem tags
+  tags = sim.problems.map((p) => {
+    const s = worldToScreen(p.x, 21, p.z);
+    return { id: p.id, kind: p.kind, x: s.x, y: s.y, assigned: p.staffId != null, progress: p.progress, age: p.age };
+  });
+  if (drag) drag.target = nearestTag(drag.x, drag.y - 70);
+
+  audio.crowd(sim.excitement, sim.mood, screen === 'play', rdt);
+  renderer.render(scene, camera);
+  hud.draw(sim, ready ? screen : 'loading', tags, drag, animT, rdt, audio.muted);
+  frames++;
+  requestAnimationFrame(frame);
+}
+requestAnimationFrame(frame);
+
+// expose for headless verification
+(window as unknown as { __game: unknown }).__game = {
+  get sim() { return sim; },
+  get screen() { return screen; },
+  get tags() { return tags; },
+  get frames() { return frames; },
+  get props() { return trucks.filter(Boolean).length; },
+  get info() { return { calls: renderer.info.render.calls, tris: renderer.info.render.triangles }; },
+  hud,
+  STAFF_ROOM,
+};
