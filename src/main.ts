@@ -3,17 +3,20 @@ import * as THREE from 'three';
 import { GLTFLoader } from 'three/examples/jsm/loaders/GLTFLoader.js';
 import { C, hex, TEAM, RELOCATION_CITIES } from './config.ts';
 import { botAct, type Strategy } from './sim/bots.ts';
-import { Sim, TICK, PROBLEM_TITLE, type SimEvent } from './sim/sim.ts';
+import { Sim, TICK, type SimEvent, type Problem } from './sim/sim.ts';
 import { SECTIONS, FACILITIES, STAFF_ROOM } from './sim/layout.ts';
 import { PRESETS, type Preset } from './sim/presets.ts';
+import { TITLE } from './sim/kinds.ts';
+import { QUIRKS } from './sim/quirks.ts';
 import { buildStadium, groundMat } from './render/stadium.ts';
 import { Crowd } from './render/crowd.ts';
 import { FieldViz } from './render/field.ts';
 import { StaffViz, LOOK } from './render/staffViz.ts';
 import { Fx } from './render/fx.ts';
-import { PostMarkers } from './render/posts.ts';
+import { PostMarkers, type PostScreen } from './render/posts.ts';
 import { toon, addOutline, outlineUniforms, rimUniform } from './render/toon.ts';
-import { Hud, type Screen, type Tag, type DragState } from './ui/hud.ts';
+import { Hud, SPEC_TITLE, type Screen, type Tag } from './ui/hud.ts';
+import { retarget, startDrag, type DragState, type DropScene } from './ui/drop.ts';
 import { GameAudio } from './audio/audio.ts';
 
 // ---- debug / verification params ----
@@ -24,8 +27,9 @@ const BOT: Strategy | null = botParam === '1' || botParam === 'nearest' ? 'neare
 const AUTOSTART = params.has('autostart');
 const FORCE_CUT = params.get('shot') === 'drag';
 const SKIP = Number(params.get('skip') || 0); // verification: fast-forward N sim seconds at start
-// ?preset=rookies|deepBench|shinyPipes picks the crew and stadium state (default rookies)
-const PRESET: Preset = PRESETS.find((p) => p.id === params.get('preset')) ?? PRESETS[0];
+// ?preset=rookies|deepBench|shinyPipes picks the crew and skips the presets screen (?autostart: rookies unless set)
+const PRESET_PARAM: Preset | null = PRESETS.find((p) => p.id === params.get('preset')) ?? null;
+let preset: Preset = PRESET_PARAM ?? PRESETS[0];
 let seed = Number(params.get('seed') || Math.floor(Math.random() * 1e6));
 
 // ---- renderer ----
@@ -66,12 +70,13 @@ const fx = new Fx(scene, stadium);
 const postMarkers = new PostMarkers(scene);
 const vizDeps = { fx, crowd, kiosks: stadium.kiosks };
 
-let sim = new Sim(seed, { preset: PRESET });
+let sim = new Sim(seed, { preset });
 let staffViz = new StaffViz(sim, scene, vizDeps);
 // Wear is fixed for a game in this phase: paint it whenever a new Sim is made.
 const applyWear = () => sim.infra.wear.forEach((w, fid) => stadium.setWear(fid, w));
 applyWear();
 const hud = new Hud(hudCanvas);
+hud.crewTitle = preset.title;
 const audio = new GameAudio();
 
 // ---- Kenney props (CC0): tailgate tents and the moving trucks ----
@@ -135,7 +140,9 @@ let scoreFlash = 0;
 let animT = 0;
 let acc = 0;
 let tags: Tag[] = [];
+let posts: readonly PostScreen[] = [];
 let frames = 0;
+let switching = false; // a screen-changing tap is in flight
 
 // ---- layout ----
 function resize() {
@@ -174,7 +181,7 @@ function drawScoreboard() {
     c.fillStyle = hex(C.gold);
     c.font = '76px "Lilita One"';
     c.fillText('TOUCHDOWN!', 256, 100);
-  } else if (screen === 'title' || sim.phase === 'pregame') {
+  } else if (sim.phase === 'title' || sim.phase === 'pregame') {
     c.textAlign = 'center';
     c.fillStyle = hex(C.cream);
     c.font = '58px "Lilita One"';
@@ -215,9 +222,25 @@ function applyLight(k: number) {
 }
 applyLight(0);
 
-// ---- game flow ----
+// ---- game flow: presets -> posting -> play -> final/relocated -> presets ----
+// A fresh Sim for this seed and crew; its staff stand at the preset's posts until the player moves them.
+function newSim(p: Preset) {
+  preset = p;
+  sim = new Sim(seed, { preset: p });
+  staffViz.dispose();
+  staffViz = new StaffViz(sim, scene, vizDeps);
+  applyWear();
+  hud.crewTitle = p.title;
+}
+
+function choosePreset(i: number) {
+  newSim(PRESETS[i]);
+  screen = 'posting';
+}
+
 function startGame() {
   screen = 'play';
+  drag = null;
   audio.unlock();
   sim.start();
   for (let i = 0; i < SKIP / TICK && sim.phase !== 'final' && sim.phase !== 'relocated'; i++) {
@@ -228,20 +251,27 @@ function startGame() {
   if (SKIP) hud.clearToasts();
 }
 
-function resetGame() {
+function nextGameDay() {
   seed = (seed * 31 + 7) % 1000003;
-  sim = new Sim(seed, { preset: PRESET });
-  staffViz.dispose();
-  staffViz = new StaffViz(sim, scene, vizDeps);
-  applyWear();
+  newSim(preset);
   night = 0;
   lightsStep = -1;
   applyLight(0);
   finalDelay = -1;
   vansT = -1;
   trucks.forEach((t, i) => t && t.position.set(-20 + i * 10, 0, 101));
-  screen = 'play';
-  sim.start();
+  drag = null;
+  hud.clearToasts();
+  screen = 'presets';
+}
+
+// Run a screen change after the button's squash, once per tap.
+function later(fn: () => void) {
+  switching = true;
+  setTimeout(() => {
+    switching = false;
+    fn();
+  }, 160);
 }
 
 const worldToScreen = (x: number, y: number, z: number) => {
@@ -249,9 +279,13 @@ const worldToScreen = (x: number, y: number, z: number) => {
   return { x: (v.x * 0.5 + 0.5) * hud.w, y: (-v.y * 0.5 + 0.5) * hud.h };
 };
 
-function sectionOf(fid: number | null) {
-  return fid == null ? '' : SECTIONS[FACILITIES[fid].sectionId].label.replace('SEC ', '');
+// The section a problem is in: its stand's section, or the cannon's target.
+function sectionOf(p: Problem) {
+  const sid = p.facilityId != null ? FACILITIES[p.facilityId].sectionId : p.sectionId;
+  return sid == null ? '' : SECTIONS[sid].label.replace('SEC ', '');
 }
+
+const nameOf = (staffId: number) => sim.staff[staffId]?.name.toUpperCase() ?? '';
 
 function handle(e: SimEvent) {
   switch (e.type) {
@@ -293,8 +327,9 @@ function handle(e: SimEvent) {
     }
     case 'problem': {
       const p = sim.problems.find((p) => p.id === e.id);
-      const where = p && p.kind === 'cannon' ? `AIMED AT ${SECTIONS[p.sectionId!].label.replace('SEC ', '')}` : `IN ${sectionOf(p?.facilityId ?? null)}`;
-      hud.toast(`${PROBLEM_TITLE[e.kind]} ${where}`, C.trouble, false);
+      const title = TITLE[e.kind][p?.size ?? 'big'];
+      const where = !p ? '' : p.kind === 'cannon' ? ` AIMED AT ${sectionOf(p)}` : ` IN ${sectionOf(p)}`;
+      hud.toast(title + where, C.trouble, false);
       if (e.kind === 'geyser' || e.kind === 'foam') audio.glug();
       else if (e.kind === 'fire') audio.crackle();
       else if (e.kind === 'gulls') audio.squawk();
@@ -304,17 +339,28 @@ function handle(e: SimEvent) {
     }
     case 'escalated': {
       const p = sim.problems.find((q) => q.id === e.id);
-      if (p) fx.escalated(p);
+      if (p) {
+        fx.escalated(p);
+        hud.toast(`${TITLE[p.kind].small} → ${TITLE[p.kind].big} IN ${sectionOf(p)}`, C.trouble, false);
+      }
       break;
     }
     case 'specialty': {
       staffViz.rebuild(e.staffId);
       const s = sim.staff[e.staffId];
       fx.burst(s.x, 5, s.z, [LOOK[e.kind].color, C.gold, C.cream], 18, 18);
+      hud.toast(`${nameOf(e.staffId)} IS A ${SPEC_TITLE[e.kind]} NOW`, C.home, false);
       break;
     }
     case 'levelup':
       staffViz.rebuild(e.staffId);
+      hud.toast(`${nameOf(e.staffId)} HIT LEVEL ${e.level}`, C.good, false);
+      break;
+    case 'quirk':
+      hud.toast(`${nameOf(e.staffId)}: ${QUIRKS[e.quirk].name}`, C.away, false);
+      break;
+    case 'assigned':
+      if (e.loud) hud.popToken(e.staffId, 'I GOT IT!');
       break;
     case 'fixed': {
       fx.fixed(e.kind, e.x, e.z, e.size);
@@ -352,46 +398,42 @@ function pointer(e: PointerEvent) {
   return { x: e.clientX - r.left, y: e.clientY - r.top };
 }
 
-function nearestTag(x: number, y: number): number | null {
-  let best: number | null = null;
-  let bd = 92;
-  for (const t of tags) {
-    if (t.assigned) continue;
-    const d = Math.hypot(t.x - x, t.y - 30 - y);
-    if (d < bd) {
-      bd = d;
-      best = t.id;
-    }
-  }
-  return best;
-}
+const dropScene = (): DropScene => ({ bench: hud.bench, tags, posts });
+const openProblem = (id: number) => sim.problems.some((p) => p.id === id && p.staffId == null);
 
 hudCanvas.addEventListener('pointerdown', (e) => {
   e.preventDefault();
   const p = pointer(e);
   audio.unlock();
-  if (screen === 'title') {
-    if (hud.hitButton(p.x, p.y)) {
-      hud.pressButton();
-      setTimeout(startGame, 160);
+  if (switching || drag) return;
+  if (screen === 'presets') {
+    const i = hud.hitPreset(p.x, p.y);
+    if (i != null) {
+      hud.pressPreset(i);
+      later(() => choosePreset(i));
     }
     return;
   }
   if (screen === 'final' || screen === 'relocated') {
     if (hud.hitButton(p.x, p.y) && (screen === 'relocated' || finalDelay < 0)) {
       hud.pressButton();
-      setTimeout(resetGame, 160);
+      later(nextGameDay);
     }
     return;
   }
-  if (screen !== 'play') return;
-  if (hud.hitMute(p.x, p.y)) {
+  if (screen === 'posting' && hud.hitButton(p.x, p.y)) {
+    hud.pressButton();
+    later(startGame);
+    return;
+  }
+  if (screen !== 'play' && screen !== 'posting') return;
+  if (screen === 'play' && hud.hitMute(p.x, p.y)) {
     audio.toggleMute();
     return;
   }
   const id = hud.hitToken(p.x, p.y);
-  if (id != null && sim.canAssign(id)) {
-    drag = { staffId: id, x: p.x, y: p.y, target: null };
+  if (id != null && (screen === 'posting' || sim.canAssign(id))) {
+    drag = startDrag(id, p.x, p.y);
     hud.pressToken(id);
     audio.pickup();
     hudCanvas.setPointerCapture(e.pointerId);
@@ -403,22 +445,34 @@ hudCanvas.addEventListener('pointermove', (e) => {
   const p = pointer(e);
   drag.x = p.x;
   drag.y = p.y;
-  drag.target = nearestTag(p.x, p.y - 70);
+  retarget(drag, dropScene(), openProblem);
 });
 
-function endDrag() {
+// Release: do what the target shown says, if it still holds. Anything else springs the token back.
+function endDrag(e: PointerEvent) {
   if (!drag) return;
-  if (drag.target != null && sim.assign(drag.staffId, drag.target)) {
-    audio.drop(true);
-    const s = drag;
-    hud.pop('GO!', s.x, s.y - 90, C.gold);
-  } else {
-    audio.drop(false);
-  }
+  const p = pointer(e);
+  drag.x = p.x;
+  drag.y = p.y;
+  retarget(drag, dropScene(), openProblem);
+  const { staffId, target } = drag;
   drag = null;
+  let ok = false;
+  if (target.kind === 'problem' && screen === 'play') {
+    ok = sim.assign(staffId, target.id);
+    if (ok) hud.pop('GO!', p.x, p.y - 90, C.gold);
+  } else if (target.kind === 'post' && sim.staff[staffId].postId !== target.id) {
+    if (screen === 'posting') ok = sim.setPost(staffId, target.id);
+    else if (screen === 'play') ok = sim.moveTo(staffId, target.id);
+  }
+  audio.drop(ok);
+  if (!ok) hud.pressToken(staffId); // spring back onto the bench
 }
 hudCanvas.addEventListener('pointerup', endDrag);
-hudCanvas.addEventListener('pointercancel', () => (drag = null));
+hudCanvas.addEventListener('pointercancel', () => {
+  if (drag) hud.pressToken(drag.staffId);
+  drag = null;
+});
 
 // ---- frame ----
 let last = performance.now();
@@ -426,7 +480,7 @@ let ready = false;
 document.fonts.load('20px "Lilita One"').then(() => {
   hud.fontReady = true;
   ready = true;
-  screen = 'title';
+  screen = PRESET_PARAM ? 'posting' : 'presets';
   drawScoreboard();
   if (AUTOSTART) startGame();
 });
@@ -474,8 +528,8 @@ function frame(now: number) {
   }
   scoreFlash = Math.max(0, scoreFlash - rdt);
 
-  // cutaway while dragging
-  const wantCut = drag || FORCE_CUT ? 1 : 0;
+  // cutaway while dragging and while posting the crew
+  const wantCut = drag || FORCE_CUT || screen === 'posting' ? 1 : 0;
   cut += (wantCut - cut) * Math.min(1, rdt * 14);
   if (Math.abs(cut - wantCut) < 0.01) cut = wantCut;
   const op = 1 - 0.84 * cut;
@@ -515,16 +569,17 @@ function frame(now: number) {
 
   if (Math.floor(animT * 10) % 3 === 0) drawScoreboard();
 
-  // problem tags
+  // problem tags and post markers on screen
   tags = sim.problems.map((p) => {
     const s = worldToScreen(p.x, 21, p.z);
-    return { id: p.id, kind: p.kind, x: s.x, y: s.y, assigned: p.staffId != null, progress: p.progress, age: p.age };
+    return { id: p.id, kind: p.kind, size: p.size, x: s.x, y: s.y, assigned: p.staffId != null, progress: p.progress, age: p.age };
   });
-  if (drag) drag.target = nearestTag(drag.x, drag.y - 70);
+  posts = postMarkers.screenPositions(camera, hud.w, hud.h);
+  if (drag) retarget(drag, dropScene(), openProblem);
 
   audio.crowd(sim.excitement, sim.mood, screen === 'play', rdt);
   renderer.render(scene, camera);
-  hud.draw(sim, ready ? screen : 'loading', tags, drag, animT, rdt, audio.muted);
+  hud.draw(sim, ready ? screen : 'loading', tags, drag, posts, animT, rdt, audio.muted);
   frames++;
   requestAnimationFrame(frame);
 }
@@ -536,9 +591,12 @@ requestAnimationFrame(frame);
   get screen() { return screen; },
   get tags() { return tags; },
   get frames() { return frames; },
+  get drag() { return drag; },
   get props() { return trucks.filter(Boolean).length; },
   get info() { return { calls: renderer.info.render.calls, tris: renderer.info.render.triangles }; },
   postScreens: () => postMarkers.screenPositions(camera, hud.w, hud.h),
+  /** Test-only: remove a problem with no fix (play.mjs check e). */
+  resolveProblem: (id: number) => sim.debugResolve(id),
   hud,
   STAFF_ROOM,
 };

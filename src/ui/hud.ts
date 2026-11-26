@@ -3,28 +3,35 @@
 import { C, hex, TEAM } from '../config.ts';
 import { drawIcon, type IconName } from './icons.ts';
 import { LINE_WORK_S, type Sim, type ProblemKind, REVENUE_TARGET } from '../sim/sim.ts';
-import { KIND_OF } from '../sim/kinds.ts';
-import { primarySpecialty } from '../sim/staff.ts';
+import { KIND_OF, type Size, type XpKind } from '../sim/kinds.ts';
+import { primarySpecialty, level, type StaffMember } from '../sim/staff.ts';
+import { PRESETS } from '../sim/presets.ts';
 import { LOOK, type Spec } from '../render/staffViz.ts';
+import type { PostScreen } from '../render/posts.ts';
+import { ToastQueue, TOAST_DUR, type ShownToast } from './toastQueue.ts';
+import { GHOST_DY, TAG_LIFT, type DragState } from './drop.ts';
+
+export type { DragState } from './drop.ts';
 
 const FONT = '"Lilita One", system-ui, sans-serif';
 const INK = hex(C.ink);
+const ARROW_W = 1.0; // width of the drawn arrow (Lilita One has no → glyph), in ems
 
 export const PROBLEM_ICON: Record<ProblemKind, IconName> = {
   geyser: 'water-splash', foam: 'beer-stein', fire: 'flame', gulls: 'seagull', cannon: 'cannon', line: 'stopwatch',
 };
-export const SPEC_ICON: Record<Spec, IconName> = {
-  plumbing: 'monkey-wrench', grills: 'chef-toque', taps: 'beer-stein', netting: 'whistle',
-  cannon: 'cannon', service: 'running-shoe', generic: 'monkey-wrench',
+export const SPEC_TITLE: Record<XpKind, string> = {
+  plumbing: 'PLUMBER', grills: 'GRILL BOSS', taps: 'TAP WIZARD', netting: 'BIRD COP', cannon: 'CANNONEER', service: 'REGISTER ACE',
 };
 // Light token colors take an ink icon; darker ones a cream icon with an ink outline.
 const INK_ICON: ReadonlySet<Spec> = new Set<Spec>(['grills', 'taps', 'service', 'generic']);
 
-export type Screen = 'loading' | 'title' | 'play' | 'final' | 'relocated';
+export type Screen = 'loading' | 'presets' | 'posting' | 'play' | 'final' | 'relocated';
 
 export interface Tag {
   id: number;
   kind: ProblemKind;
+  size: Size;
   x: number;
   y: number;
   assigned: boolean;
@@ -32,20 +39,12 @@ export interface Tag {
   age: number;
 }
 
-export interface DragState {
-  staffId: number;
-  x: number;
-  y: number;
-  target: number | null;
-}
-
-interface Toast {
+interface BigToast {
   text: string;
   sub?: string;
   color: number;
   t: number;
   dur: number;
-  big: boolean;
 }
 
 interface Pop {
@@ -73,17 +72,26 @@ export class Hud {
   dpr = 1;
   safe = { top: 0, bottom: 0, left: 0, right: 0 };
   fontReady = false;
-  tokens: Rect[] = [];
+  tokens: Rect[] = []; // index = staff id
+  presetButtons: Rect[] = [];
   button: Rect | null = null;
   muteRect: Rect = { x: 0, y: 0, w: 0, h: 0 };
+  bench: Rect = { x: 0, y: 0, w: 0, h: 0 }; // the bench panel, its STAFF tab included
   topBottom = 0; // y where the HUD's top block ends
   benchTop = 0;
-  private toasts: Toast[] = [];
+  private tw = 50; // token width
+  private th = 44; // token height
+  private labelW = 56; // room for a token's two text lines
+  private tokenCount = -1;
+  private bigs: BigToast[] = [];
+  private queue = new ToastQueue();
+  private toastY = new WeakMap<ShownToast, number>();
   private pops: Pop[] = [];
   private shownRevenue = 0;
-  private press: { kind: 'token' | 'button'; id: number; t: number } | null = null;
+  private press: { kind: 'token' | 'button' | 'preset'; id: number; t: number } | null = null;
   sweep = -1;
   city = '';
+  crewTitle = ''; // the chosen preset, shown on the posting screen
 
   constructor(canvas: HTMLCanvasElement) {
     this.canvas = canvas;
@@ -108,27 +116,49 @@ export class Hud {
   }
 
   private layout() {
-    const benchH = 112;
-    this.benchTop = this.h - this.safe.bottom - benchH - 8;
     const bw = Math.min(this.w - 16, 420);
+    // Room for 6 tokens with 8 px gaps; never under 44 px.
+    this.tw = Math.max(44, Math.min(56, (bw - 7 * 8) / 6));
+    this.th = Math.max(44, this.tw - 6);
+    // tab clearance, token, pips, two 14 px lines, padding
+    const benchH = Math.ceil(16 + this.th + 44 + 8);
+    this.benchTop = this.h - this.safe.bottom - benchH - 8;
     const bx = (this.w - bw) / 2;
-    const tw = Math.min(70, (bw - 40) / 4);
-    const gap = (bw - 4 * tw) / 5;
-    this.tokens = [0, 1, 2, 3].map((i) => ({ x: bx + gap + i * (tw + gap), y: this.benchTop + 22, w: tw, h: tw - 10 }));
+    this.bench = { x: bx, y: this.benchTop - 12, w: bw, h: benchH + 12 };
+    this.tokenCount = -1;
     this.topBottom = this.safe.top + 8 + 62 + 10 + 34;
   }
 
-  toast(text: string, color: number, big = false, sub?: string, dur = 1.8) {
-    if (!big) this.toasts = this.toasts.filter((t) => t.big || this.toasts.indexOf(t) > this.toasts.length - 2);
-    this.toasts.push({ text, sub, color, t: 0, dur, big });
+  // As many tokens as there are staff (1–6), centred; fewer staff get wider spacing so names fit.
+  private layoutTokens(n: number) {
+    const bw = this.bench.w;
+    const pitch = Math.min((bw - 8) / n, this.tw + 40);
+    this.labelW = pitch - 4;
+    this.tokens = Array.from({ length: n }, (_, i) => ({
+      x: this.w / 2 + (i - (n - 1) / 2) * pitch - this.tw / 2, y: this.benchTop + 16, w: this.tw, h: this.th,
+    }));
+    this.tokenCount = n;
+  }
+
+  /** Small toasts queue (at most 2 visible); big ones play one at a time in the centre. */
+  toast(text: string, color: number, big = false, sub?: string, dur = TOAST_DUR) {
+    if (big) this.bigs.push({ text, sub, color, t: 0, dur });
+    else this.queue.push({ text, color, dur });
   }
 
   clearToasts() {
-    this.toasts = [];
+    this.bigs = [];
+    this.queue.clear();
   }
 
   pop(text: string, x: number, y: number, color: number = C.gold) {
     this.pops.push({ text, x, y, t: 0, color });
+  }
+
+  /** A pop over a staffer's bench token. */
+  popToken(staffId: number, text: string, color: number = C.gold) {
+    const r = this.tokens[staffId];
+    if (r) this.pop(text, r.x + r.w / 2, r.y - 8, color);
   }
 
   pressToken(id: number) {
@@ -139,13 +169,26 @@ export class Hud {
     this.press = { kind: 'button', id: 0, t: 0.18 };
   }
 
+  pressPreset(i: number) {
+    this.press = { kind: 'preset', id: i, t: 0.18 };
+  }
+
   hitToken(x: number, y: number): number | null {
-    for (let i = 0; i < this.tokens.length; i++) if (inRect(this.tokens[i], x, y, 8)) return i;
+    // the token plus its pips and name below; a narrow side pad so neighbours never overlap
+    for (let i = 0; i < this.tokens.length; i++) {
+      const r = this.tokens[i];
+      if (x >= r.x - 4 && x <= r.x + r.w + 4 && y >= r.y - 8 && y <= r.y + r.h + 40) return i;
+    }
     return null;
   }
 
   hitButton(x: number, y: number) {
     return !!this.button && inRect(this.button, x, y, 6);
+  }
+
+  hitPreset(x: number, y: number): number | null {
+    const i = this.presetButtons.findIndex((r) => inRect(r, x, y, 4));
+    return i < 0 ? null : i;
   }
 
   hitMute(x: number, y: number) {
@@ -202,12 +245,69 @@ export class Hud {
     return w > maxW ? Math.max(14, Math.floor((size * maxW) / w)) : size;
   }
 
+  private measure(s: string, size: number) {
+    this.ctx.font = `${size}px ${FONT}`;
+    return this.ctx.measureText(s).width;
+  }
+
+  // Text that may hold "→": Lilita One has no arrow glyph, so the arrow is drawn as a shape.
+  private richWidth(s: string, size: number) {
+    const parts = s.split('→');
+    return parts.reduce((a, p) => a + this.measure(p, size), 0) + (parts.length - 1) * size * ARROW_W;
+  }
+
+  private richText(s: string, x: number, y: number, size: number, fill: number, stroke: number) {
+    const parts = s.split('→');
+    if (parts.length === 1) return this.text(s, x, y, size, fill, 'center', stroke);
+    let px = x - this.richWidth(s, size) / 2;
+    parts.forEach((p, i) => {
+      this.text(p, px, y, size, fill, 'left', stroke);
+      px += this.measure(p, size);
+      if (i < parts.length - 1) {
+        this.arrow(px + size * 0.1, y, size * 0.8, size * 0.62, fill, stroke);
+        px += size * ARROW_W;
+      }
+    });
+  }
+
+  private arrow(x: number, y: number, w: number, h: number, fill: number, stroke: number) {
+    const c = this.ctx;
+    const shaft = h * 0.4, head = w * 0.48;
+    c.beginPath();
+    c.moveTo(x, y - shaft / 2);
+    c.lineTo(x + w - head, y - shaft / 2);
+    c.lineTo(x + w - head, y - h / 2);
+    c.lineTo(x + w, y);
+    c.lineTo(x + w - head, y + h / 2);
+    c.lineTo(x + w - head, y + shaft / 2);
+    c.lineTo(x, y + shaft / 2);
+    c.closePath();
+    c.lineJoin = 'round';
+    if (stroke) {
+      c.lineWidth = stroke * 2;
+      c.strokeStyle = INK;
+      c.stroke();
+    }
+    c.fillStyle = hex(fill);
+    c.fill();
+  }
+
+  // A one-line 14 px label that fits maxW: the full text, else its first word, else trimmed letters.
+  private shortLabel(s: string, maxW: number) {
+    if (this.measure(s, 14) <= maxW) return s;
+    let out = s.split(' ')[0];
+    while (out.length > 1 && this.measure(out, 14) > maxW) out = out.slice(0, -1);
+    return out;
+  }
+
   // ---------- frame ----------
-  draw(sim: Sim, screen: Screen, tags: Tag[], drag: DragState | null, t: number, dt: number, muted: boolean) {
+  draw(sim: Sim, screen: Screen, tags: Tag[], drag: DragState | null, posts: readonly PostScreen[], t: number, dt: number, muted: boolean) {
     const c = this.ctx;
     c.setTransform(this.dpr, 0, 0, this.dpr, 0, 0);
     c.clearRect(0, 0, this.w, this.h);
     this.button = null;
+    this.presetButtons = [];
+    if (this.tokenCount !== sim.staff.length) this.layoutTokens(sim.staff.length);
     if (this.press) {
       this.press.t -= dt;
       if (this.press.t <= 0) this.press = null;
@@ -216,16 +316,24 @@ export class Hud {
     if (screen === 'loading' || !this.fontReady) return this.loading(t);
     this.vignette();
     if (this.sweep >= 0) this.drawSweep();
-    if (screen === 'title') return this.title(t);
+    if (screen === 'presets') return this.presets(t);
+    if (screen === 'posting') {
+      this.postLabels(posts, drag, true);
+      this.postingHeader(t);
+      this.benchPanel(sim, drag, t, tags, screen);
+      if (drag) this.dragGhost(sim, drag, screen);
+      return;
+    }
     this.scorebug(sim);
     this.moodRow(sim, t, dt, muted);
     if (screen === 'play') {
-      this.drawTags(tags, drag, t);
-      this.bench(sim, drag, t, tags);
+      if (drag) this.postLabels(posts, drag, false);
+      this.drawTags(sim, tags, drag, t);
+      this.benchPanel(sim, drag, t, tags, screen);
     }
     this.drawPops(dt);
-    this.drawToasts(dt);
-    if (drag) this.dragGhost(sim, drag);
+    this.drawToasts(dt, !!drag);
+    if (drag) this.dragGhost(sim, drag, screen);
     if (screen === 'final') this.finalScreen(sim, t);
     if (screen === 'relocated') this.relocated(t);
   }
@@ -383,12 +491,15 @@ export class Hud {
     }
   }
 
-  private drawTags(tags: Tag[], drag: DragState | null, t: number) {
+  private drawTags(sim: Sim, tags: Tag[], drag: DragState | null, t: number) {
     const c = this.ctx;
     for (const g of tags) {
-      const hot = drag && drag.target === g.id;
-      const s = (drag ? 1.15 : 1) * (hot ? 1.2 : 1);
-      const shake = g.age > 12 && !g.assigned ? Math.sin(t * 30 + g.id) * 2 : 0;
+      const hot = !!drag && drag.target.kind === 'problem' && drag.target.id === g.id;
+      const small = g.size === 'small';
+      // small trouble reads smaller and calm; big trouble pulses until someone takes it
+      const pulse = !small && !g.assigned ? 1 + 0.06 * Math.sin(t * 7 + g.id) : 1;
+      const s = (small ? 0.8 : pulse) * (drag ? 1.15 : 1) * (hot ? 1.2 : 1);
+      const shake = !small && g.age > 12 && !g.assigned ? Math.sin(t * 30 + g.id) * 2 : 0;
       const w = 60 * s, h = 36 * s;
       const gx = Math.max(w / 2 + 6, Math.min(this.w - w / 2 - 6, g.x));
       const x = gx - w / 2 + shake;
@@ -404,7 +515,7 @@ export class Hud {
       c.lineWidth = 2.5;
       c.strokeStyle = INK;
       c.stroke();
-      drawIcon(c, SPEC_ICON[need], rx, y + h / 2, h * 0.5, INK_ICON.has(need) ? INK : hex(C.cream));
+      drawIcon(c, LOOK[need].icon, rx, y + h / 2, h * 0.5, INK_ICON.has(need) ? INK : hex(C.cream));
       // pointer
       c.beginPath();
       const px = Math.max(x + 10, Math.min(x + w - 10, g.x));
@@ -420,65 +531,119 @@ export class Hud {
         this.panel(x, y - 14, bw, 10, C.ink, 3, 0, 2);
         c.fillStyle = hex(C.good);
         c.fillRect(x + 2, y - 12, (bw - 4) * Math.min(1, g.progress), 6);
+      } else if (drag) {
+        // how long the dragged staffer would take to have it fixed
+        const eta = sim.etaTo(drag.staffId, g.id);
+        if (Number.isFinite(eta)) this.text(Math.ceil(eta) + 's', gx, y - 14, hot ? 24 : 19, hot ? C.gold : C.cream, 'center', 3);
       }
-      if (hot) this.text('DROP!', gx, y - 26, 20, C.gold);
     }
   }
 
-  private bench(sim: Sim, drag: DragState | null, t: number, tags: Tag[]) {
-    const bw = Math.min(this.w - 16, 420);
-    const bx = (this.w - bw) / 2;
+  // Post ids at the post markers (all of them on the posting screen; only the hot one mid-game).
+  private postLabels(posts: readonly PostScreen[], drag: DragState | null, all: boolean) {
+    const c = this.ctx;
+    const hotId = drag && drag.target.kind === 'post' ? drag.target.id : null;
+    for (const p of posts) {
+      const hot = p.id === hotId;
+      if (!all && !hot) continue;
+      if (hot) {
+        c.beginPath();
+        c.ellipse(p.x, p.y, 24, 16, 0, 0, Math.PI * 2);
+        c.lineWidth = 7;
+        c.strokeStyle = INK;
+        c.stroke();
+        c.lineWidth = 4;
+        c.strokeStyle = hex(C.gold);
+        c.stroke();
+      }
+      // below the ring, unless that would run into the bench
+      const ly = p.y + 24 > this.bench.y - 10 ? p.y - 26 : p.y + 24;
+      this.text(p.id, p.x, ly, hot ? 20 : 14, hot ? C.gold : C.cream, 'center', 2.5);
+    }
+  }
+
+  private benchPanel(sim: Sim, drag: DragState | null, t: number, tags: Tag[], screen: Screen) {
+    const { x: bx, w: bw } = this.bench;
     const by = this.benchTop;
     this.panel(bx, by, bw, this.h - this.safe.bottom - 8 - by, C.cream, 12, 5, 3);
     this.panel(bx + 10, by - 12, 92, 24, C.home, 6, 3, 2.5);
     this.text('STAFF', bx + 56, by, 16, C.cream, 'center', 2);
     const wanted = new Set(tags.filter((g) => !g.assigned).map((g) => KIND_OF[g.kind]));
-    const c = this.ctx;
     sim.staff.forEach((s, i) => {
       const r = this.tokens[i];
-      if (!r) return; // 4 token slots until Task 10's 6-token bench
-      const spec = primarySpecialty(s);
-      const pressed = this.press && this.press.kind === 'token' && this.press.id === i ? this.press.t / 0.18 : 0;
-      const dragging = drag && drag.staffId === i;
-      const avail = sim.canAssign(i);
-      const sq = 1 - pressed * 0.12;
-      const w = r.w * (1 + pressed * 0.12), h = r.h * sq;
-      const x = r.x + (r.w - w) / 2, y = r.y + (r.h - h);
-      if (avail && s.specialties.some((k) => wanted.has(k)) && !dragging) {
-        const p = 0.5 + 0.5 * Math.sin(t * 8);
-        this.panel(x - 5 - p * 2, y - 5 - p * 2, w + 10 + p * 4, h + 10 + p * 4, C.gold, 12, 0, 3);
-      }
-      this.panel(x, y, w, h, dragging ? C.concrete : LOOK[spec].color, 10, 4, 3);
-      if (!dragging) drawIcon(c, SPEC_ICON[spec], x + w / 2, y + h / 2, h * 0.66, INK_ICON.has(spec) ? INK : hex(C.cream), INK_ICON.has(spec) ? undefined : INK, 2);
-      let label = s.name;
-      let lc: number = C.ink;
-      if (s.state === 'run') { label = 'RUNNING'; lc = C.home; }
-      else if (s.state === 'work') { label = s.problemId == null ? 'ON REGISTER' : 'FIXING'; lc = C.home; }
-      else if (s.state === 'move') { label = 'MOVING'; lc = C.home; }
-      if (!avail) {
-        c.fillStyle = 'rgba(27,26,46,0.55)';
-        this.shapePath(x, y, w, h, 10);
-        c.fill();
-        if (s.state === 'work') {
-          const p = s.problemId != null ? (sim.problems.find((p) => p.id === s.problemId)?.progress ?? 0) : 1 - s.workT / LINE_WORK_S;
-          c.fillStyle = hex(C.good);
-          c.fillRect(x + 6, y + h - 12, (w - 12) * Math.min(1, p), 6);
-        }
-      }
-      this.text(label, r.x + r.w / 2, r.y + r.h + 14, this.fit(label, 14, r.w + 18), lc, 'center', 0);
+      if (r) this.token(sim, s, r, drag, t, wanted, screen);
     });
   }
 
-  private dragGhost(sim: Sim, d: DragState) {
-    const spec = primarySpecialty(sim.staff[d.staffId]);
+  private token(sim: Sim, s: StaffMember, r: Rect, drag: DragState | null, t: number, wanted: Set<XpKind>, screen: Screen) {
+    const c = this.ctx;
+    const i = s.id;
+    const spec = primarySpecialty(s);
+    const look = LOOK[spec];
+    const pressed = this.press && this.press.kind === 'token' && this.press.id === i ? this.press.t / 0.18 : 0;
+    const dragging = !!drag && drag.staffId === i;
+    const avail = screen === 'posting' || sim.canAssign(i);
+    const sq = 1 - pressed * 0.12;
+    const w = r.w * (1 + pressed * 0.12), h = r.h * sq;
+    const x = r.x + (r.w - w) / 2, y = r.y + (r.h - h);
+    const cx = r.x + r.w / 2;
+    if (screen === 'play' && avail && s.specialties.some((k) => wanted.has(k)) && !dragging) {
+      const p = 0.5 + 0.5 * Math.sin(t * 8);
+      this.panel(x - 5 - p * 2, y - 5 - p * 2, w + 10 + p * 4, h + 10 + p * 4, C.gold, 12, 0, 3);
+    }
+    this.panel(x, y, w, h, dragging ? C.concrete : look.color, 10, 4, 3);
+    if (!dragging) {
+      const ink = INK_ICON.has(spec);
+      drawIcon(c, look.icon, cx, y + h / 2, h * 0.66, ink ? INK : hex(C.cream), ink ? undefined : INK, 2);
+    }
+    if (!avail) {
+      c.fillStyle = 'rgba(27,26,46,0.55)';
+      this.shapePath(x, y, w, h, 10);
+      c.fill();
+      if (s.state === 'work') {
+        const p = s.problemId != null ? (sim.problems.find((p) => p.id === s.problemId)?.progress ?? 0) : 1 - s.workT / LINE_WORK_S;
+        c.fillStyle = hex(C.good);
+        c.fillRect(x + 6, y + h - 12, (w - 12) * Math.min(1, p), 6);
+      }
+    }
+    // level pips
+    const lv = level(s);
+    const py = r.y + r.h + 8;
+    for (let k = 0; k < lv; k++) {
+      c.beginPath();
+      c.arc(cx + (k - (lv - 1) / 2) * 9, py, 3.2, 0, Math.PI * 2);
+      c.fillStyle = hex(C.gold);
+      c.fill();
+      c.lineWidth = 1.5;
+      c.strokeStyle = INK;
+      c.stroke();
+    }
+    // name, then post or what they're doing
+    let state = s.postId;
+    let sc: number = C.home;
+    if (s.state === 'run') { state = 'RUNNING'; sc = C.away; }
+    else if (s.state === 'work') { state = 'FIXING'; sc = C.away; }
+    else if (s.state === 'move') { state = 'MOVING'; sc = C.away; }
+    this.text(this.shortLabel(s.name.toUpperCase(), this.labelW), cx, r.y + r.h + 22, 14, C.ink, 'center', 0);
+    this.text(this.shortLabel(state, this.labelW), cx, r.y + r.h + 38, 14, sc, 'center', 0);
+  }
+
+  private dragGhost(sim: Sim, d: DragState, screen: Screen) {
+    const s = sim.staff[d.staffId];
+    if (!s) return;
+    const spec = primarySpecialty(s);
     const size = 64;
-    const x = d.x - size / 2, y = d.y - 70 - size / 2;
-    // go see-through over a target so the trouble tag stays readable
-    this.ctx.globalAlpha = d.target != null ? 0.55 : 1;
+    const x = d.x - size / 2, y = d.y - GHOST_DY - size / 2;
+    // go see-through over a target so the tag or post stays readable
+    this.ctx.globalAlpha = d.target.kind !== 'cancel' ? 0.55 : 1;
     this.panel(x, y, size, size - 6, LOOK[spec].color, 10, 6, 3);
-    drawIcon(this.ctx, SPEC_ICON[spec], d.x, y + (size - 6) / 2, 42, INK_ICON.has(spec) ? INK : hex(C.cream));
+    drawIcon(this.ctx, LOOK[spec].icon, d.x, y + (size - 6) / 2, 42, INK_ICON.has(spec) ? INK : hex(C.cream));
     this.ctx.globalAlpha = 1;
-    if (d.target == null) this.text('DRAG ONTO TROUBLE', this.w / 2, this.benchTop - 26, 18, C.cream);
+    if (d.target.kind === 'cancel') {
+      const home = inRect(this.bench, d.x, d.y - GHOST_DY);
+      const hint = home ? 'BACK TO THE BENCH' : screen === 'posting' ? 'DROP ON A POST' : 'DROP ON TROUBLE OR A POST';
+      this.text(hint, this.w / 2, this.bench.y - 18, this.fit(hint, 18, this.w - 24), C.cream);
+    }
   }
 
   private drawPops(dt: number) {
@@ -486,28 +651,66 @@ export class Hud {
       p.t += dt;
       const k = p.t / 1.1;
       const s = k < 0.15 ? 0.6 + (k / 0.15) * 0.6 : 1.2 - Math.min(0.2, (k - 0.15) * 0.5);
+      const half = this.measure(p.text, 24 * s) / 2 + 6;
+      const x = Math.max(half, Math.min(this.w - half, p.x)); // keep pops over edge tokens on screen
       this.ctx.globalAlpha = Math.max(0, 1 - Math.max(0, k - 0.6) / 0.4);
-      this.text(p.text, p.x, p.y - k * 50, 24 * s, p.color);
+      this.text(p.text, x, p.y - k * 50, 24 * s, p.color);
       this.ctx.globalAlpha = 1;
     }
     this.pops = this.pops.filter((p) => p.t < 1.1);
   }
 
-  private drawToasts(dt: number) {
-    const smalls = this.toasts.filter((t) => !t.big);
-    smalls.forEach((t, i) => {
-      t.t += dt;
-      const k = Math.min(1, t.t / 0.18);
-      const s = k < 1 ? 0.5 + k * 0.65 : 1.15 - Math.min(0.15, (t.t - 0.18) * 1.5);
-      const y = this.topBottom + 6 + i * 40;
-      const w = Math.min(this.w - 40, 320) * s;
-      const out = t.t > t.dur - 0.25 ? (t.dur - t.t) / 0.25 : 1;
-      this.ctx.globalAlpha = Math.max(0, out);
-      this.panel(this.w / 2 - w / 2, y, w, 32 * s, t.color, 8, 4, 3);
-      this.text(t.text, this.w / 2, y + 16 * s + 1, this.fit(t.text, 17 * s, w - 20), C.cream, 'center', 2.5);
-      this.ctx.globalAlpha = 1;
-    });
-    const big = this.toasts.find((t) => t.big);
+  // One line at 17 px (down to 15); longer copy breaks after its arrow, or at the middle space, onto two lines.
+  private toastLines(s: string, maxW: number): { lines: string[]; size: number } {
+    for (const size of [17, 16, 15]) if (this.richWidth(s, size) <= maxW) return { lines: [s], size };
+    let a: string, b: string;
+    const ai = s.indexOf(' → ');
+    if (ai >= 0) {
+      a = s.slice(0, ai + 2);
+      b = s.slice(ai + 3);
+    } else {
+      const mid = s.length / 2;
+      let cut = -1;
+      for (let i = 0; i < s.length; i++) if (s[i] === ' ' && (cut < 0 || Math.abs(i - mid) < Math.abs(cut - mid))) cut = i;
+      if (cut < 0) return { lines: [s], size: 14 };
+      a = s.slice(0, cut);
+      b = s.slice(cut + 1);
+    }
+    let size = 16;
+    while (size > 14 && Math.max(this.richWidth(a, size), this.richWidth(b, size)) > maxW) size--;
+    return { lines: [a, b], size };
+  }
+
+  // Mid-drag the small toasts go see-through: they sit over the north stands and must never hide a target.
+  private drawToasts(dt: number, dim: boolean) {
+    const c = this.ctx;
+    const fade = dim ? 0.25 : 1;
+    this.queue.update(dt);
+    let slot = this.topBottom + 6;
+    for (const e of this.queue.shown) {
+      const dur = e.spec.dur ?? TOAST_DUR;
+      const maxW = Math.min(this.w - 24, 360);
+      const { lines, size } = this.toastLines(e.spec.text, maxW - 24);
+      const tw = Math.max(...lines.map((l) => this.richWidth(l, size)));
+      const w = Math.min(maxW, tw + 28);
+      const h = lines.length === 1 ? 32 : 52;
+      // slide up when the one above leaves
+      const prev = this.toastY.get(e) ?? slot;
+      const y = prev + (slot - prev) * Math.min(1, dt * 12);
+      this.toastY.set(e, y);
+      const k = Math.min(1, e.t / 0.18);
+      const s = k < 1 ? 0.5 + k * 0.65 : 1.15 - Math.min(0.15, (e.t - 0.18) * 1.5);
+      c.globalAlpha = fade * Math.max(0, e.t > dur - 0.25 ? (dur - e.t) / 0.25 : 1);
+      c.save();
+      c.translate(this.w / 2, y + h / 2);
+      c.scale(s, s);
+      this.panel(-w / 2, -h / 2, w, h, e.spec.color, 8, 4, 3);
+      lines.forEach((l, i) => this.richText(l, 0, (i - (lines.length - 1) / 2) * (size + 4) + 1, size, C.cream, 2.5));
+      c.restore();
+      c.globalAlpha = 1;
+      slot += h + 8;
+    }
+    const big = this.bigs[0];
     if (big) {
       big.t += dt;
       const k = big.t;
@@ -516,7 +719,6 @@ export class Hud {
       if (k < 0.12) { sx = 0.3 + (k / 0.12) * 1.0; sy = 1.6 - (k / 0.12) * 0.8; }
       else if (k < 0.3) { const q = (k - 0.12) / 0.18; sx = 1.3 - q * 0.3; sy = 0.8 + q * 0.2; }
       const out = big.t > big.dur - 0.2 ? Math.max(0, (big.dur - big.t) / 0.2) : 1;
-      const c = this.ctx;
       c.save();
       c.translate(this.w / 2, this.h * 0.43);
       c.scale(sx, sy * out + (1 - out) * 0.1);
@@ -526,8 +728,8 @@ export class Hud {
       this.text(big.text, 0, 0, size, big.color, 'center', 4);
       if (big.sub) this.text(big.sub, 0, size * 0.85, 20, C.cream, 'center', 3);
       c.restore();
+      if (big.t >= big.dur) this.bigs.shift();
     }
-    this.toasts = this.toasts.filter((t) => t.t < t.dur);
   }
 
   private button_(label: string, cx: number, cy: number, w: number, fill: number) {
@@ -539,10 +741,11 @@ export class Hud {
     this.text(label, cx, cy + 2 + p * 6, this.fit(label, 26, ww - 24), C.cream, 'center', 3);
   }
 
-  private title(t: number) {
+  // Title layout: the logo and the game-day banner. Returns the y under the banner.
+  private titleTop(t: number) {
     const c = this.ctx;
     const cx = this.w / 2;
-    const top = this.safe.top + Math.max(40, this.h * 0.08);
+    const top = this.safe.top + Math.max(32, this.h * 0.06);
     c.fillStyle = 'rgba(27,26,46,0.35)';
     c.fillRect(0, 0, this.w, this.h);
     const wob = Math.sin(t * 2.2) * 0.03;
@@ -556,34 +759,76 @@ export class Hud {
     this.text('TYCOON', 0, s1 * 0.95, s1, C.cream, 'center', 4);
     c.restore();
     const py = top + 40 + 64 * 1.7;
+    const banner = `GAME DAY: ${TEAM.home.name} vs ${TEAM.away.name}`;
     this.panel(cx - 150, py, 300, 34, C.home, 8, 4, 3);
-    this.text(`GAME DAY: ${TEAM.home.name} vs ${TEAM.away.name}`, cx, py + 18, this.fit(`GAME DAY: ${TEAM.home.name} vs ${TEAM.away.name}`, 18, 280), C.cream, 'center', 2);
+    this.text(banner, cx, py + 18, this.fit(banner, 18, 280), C.cream, 'center', 2);
+    return py + 34;
+  }
 
-    const rows: [IconName, string, string][] = [
-      ['water-splash', 'TROUBLE ERUPTS ALL GAME', 'GEYSERS, GRILL FIRES, SEAGULLS...'],
-      ['monkey-wrench', 'DRAG STAFF ONTO IT', 'THE MATCHING SPECIALIST IS FASTEST'],
-      ['trophy', 'KEEP FAN MOOD UP', 'HIT ZERO AND THE TEAM MOVES AWAY'],
-    ];
-    const listY = this.h * 0.5;
+  private presets(t: number) {
+    const c = this.ctx;
+    const cx = this.w / 2;
+    const top = this.titleTop(t);
     const lw = Math.min(this.w - 32, 340);
-    this.panel(cx - lw / 2, listY - 10, lw, rows.length * 58 + 12, C.cream, 12, 5, 3);
-    rows.forEach(([icon, a, b], i) => {
-      const y = listY + 4 + i * 58;
-      c.beginPath();
-      c.arc(cx - lw / 2 + 32, y + 22, 20, 0, Math.PI * 2);
-      c.fillStyle = hex(i === 0 ? C.trouble : i === 1 ? C.water : C.gold);
-      c.fill();
-      c.lineWidth = 3;
-      c.strokeStyle = INK;
-      c.stroke();
-      drawIcon(c, icon, cx - lw / 2 + 32, y + 22, 26, hex(C.cream), INK, 1.5);
-      this.text(a, cx - lw / 2 + 62, y + 12, this.fit(a, 18, lw - 76), C.ink, 'left', 0);
-      this.text(b, cx - lw / 2 + 62, y + 34, this.fit(b, 14, lw - 76), C.home, 'left', 0);
+    const bh = 70, gap = 14;
+    this.text('PICK YOUR CREW', cx, top + 30, 22, C.cream, 'center', 3);
+    const listY = top + 52;
+    PRESETS.forEach((p, i) => {
+      const y = listY + i * (bh + gap);
+      const r = { x: cx - lw / 2, y, w: lw, h: bh };
+      this.presetButtons.push(r);
+      const k = this.press && this.press.kind === 'preset' && this.press.id === i ? this.press.t / 0.18 : 0;
+      const hh = bh * (1 - k * 0.1), ww = lw * (1 + k * 0.04);
+      const yy = y + (bh - hh) + k * 4;
+      this.panel(cx - ww / 2, yy, ww, hh, C.home, 12, 6 - k * 4, 3);
+      this.text(p.title, cx, yy + hh * 0.36, this.fit(p.title, 22, ww - 28), C.gold, 'center', 3);
+      const blurb = p.blurb.toUpperCase();
+      this.text(blurb, cx, yy + hh * 0.72, this.fit(blurb, 15, ww - 28), C.cream, 'center', 2.5);
     });
-    const by = Math.min(this.h - this.safe.bottom - 60, listY + rows.length * 58 + 70);
-    this.button_('OPEN THE GATES', cx, by + Math.sin(t * 5) * 2, Math.min(300, this.w - 40), C.good);
+    // how to play, when the phone is tall enough
+    const credits = this.h - this.safe.bottom - 44;
+    const rows: [IconName, string, string, number][] = [
+      ['water-splash', 'TROUBLE ERUPTS ALL GAME', 'SMALL TROUBLE LEFT ALONE TURNS BIG', C.trouble],
+      ['monkey-wrench', 'DRAG STAFF ONTO IT', 'THE MATCHING SPECIALIST IS FASTEST', C.water],
+      ['trophy', 'KEEP FAN MOOD UP', 'HIT ZERO AND THE TEAM MOVES AWAY', C.gold],
+    ];
+    const ry = listY + PRESETS.length * (bh + gap) + 10;
+    const rowH = 50;
+    const fit = Math.min(rows.length, Math.floor((credits - 10 - ry - 12) / rowH));
+    if (fit >= 2) {
+      const shown = rows.slice(0, fit);
+      this.panel(cx - lw / 2, ry, lw, shown.length * rowH + 10, C.cream, 12, 5, 3);
+      shown.forEach(([icon, a, b, col], i) => {
+        const y = ry + 5 + i * rowH;
+        c.beginPath();
+        c.arc(cx - lw / 2 + 30, y + rowH / 2, 18, 0, Math.PI * 2);
+        c.fillStyle = hex(col);
+        c.fill();
+        c.lineWidth = 3;
+        c.strokeStyle = INK;
+        c.stroke();
+        drawIcon(c, icon, cx - lw / 2 + 30, y + rowH / 2, 24, hex(C.cream), INK, 1.5);
+        this.text(a, cx - lw / 2 + 58, y + 16, this.fit(a, 17, lw - 72), C.ink, 'left', 0);
+        this.text(b, cx - lw / 2 + 58, y + 35, this.fit(b, 14, lw - 72), C.home, 'left', 0);
+      });
+    }
     this.text('ICONS: GAME-ICONS.NET (CC BY 3.0)', cx, this.h - this.safe.bottom - 32, 14, C.cream, 'center', 2);
     this.text('PROPS: KENNEY (CC0)', cx, this.h - this.safe.bottom - 14, 14, C.cream, 'center', 2);
+  }
+
+  // Posting: header and PLAY BALL where the scorebug sits, a hint where the mood row sits.
+  private postingHeader(t: number) {
+    const W = Math.min(this.w - 16, 400);
+    const x0 = (this.w - W) / 2;
+    const y0 = this.safe.top + 8;
+    const H = 62;
+    const btnW = Math.min(150, W * 0.42);
+    const hw = W - btnW - 12;
+    this.panel(x0, y0, hw, H, C.home, 12, 5, 3);
+    this.text('POST YOUR CREW', x0 + hw / 2, y0 + 22, this.fit('POST YOUR CREW', 22, hw - 20), C.cream, 'center', 3);
+    if (this.crewTitle) this.text(this.crewTitle, x0 + hw / 2, y0 + 45, this.fit(this.crewTitle, 15, hw - 20), C.gold, 'center', 2.5);
+    this.button_('PLAY BALL', x0 + W - btnW / 2, y0 + H / 2 + Math.sin(t * 5) * 2, btnW, C.good);
+    this.text('DRAG STAFF ONTO A RING', this.w / 2, y0 + H + 28, 18, C.cream, 'center', 3);
   }
 
   private finalScreen(sim: Sim, t: number) {
