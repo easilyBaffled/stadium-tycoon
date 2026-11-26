@@ -1,12 +1,18 @@
 // Game-day simulation. Plain TypeScript, no rendering, fixed tick. Testable headless.
-import { SECTIONS, FACILITIES, STAFF_ROOM, CANNON, dist, type FacilityType, type FacilityDef, type SectionDef } from './layout.ts';
+import { SECTIONS, FACILITIES, CANNON, dist, type FacilityType, type FacilityDef, type SectionDef } from './layout.ts';
 import { rollGameScript, QUARTER_LEN, PLAY_TIME, pts, type GameScript, type Team, type Drive } from './gameScript.ts';
-import type { ProblemKind } from './kinds.ts';
+import { KIND_OF, type ProblemKind, type Size, type XpKind } from './kinds.ts';
 import { mulberry32, range, weighted, pick, type Rng } from './rng.ts';
+import { makeStaff, runSpeed, fixSeconds, awardXp, type StaffMember, type Growth } from './staff.ts';
+import {
+  hesitation, moodBonus, addQuirk, earnOnFix, earnOnArrive, earnAtPhaseEnd, marathonerOf, type FixContext, type QuirkId,
+} from './quirks.ts';
+import { POSTS, postById, nearestPost, standingSpot, type Post } from './posts.ts';
+import { cloneInfra, type Infra } from './infra.ts';
+import { presetById, type Preset } from './presets.ts';
 
 export type Phase = 'title' | 'pregame' | 'q1' | 'q2' | 'half' | 'q3' | 'q4' | 'final' | 'relocated';
 export type { ProblemKind };
-export type Role = 'plumber' | 'chef' | 'security' | 'intern';
 
 export const PREGAME_LEN = 18;
 export const HALF_LEN = 20;
@@ -14,10 +20,9 @@ export const GAME_LEN = PREGAME_LEN + PLAY_TIME + HALF_LEN;
 export const FANS_PER_PARTY = 8;
 export const REVENUE_TARGET = 30000;
 export const TICK = 1 / 30;
+export const LINE_WORK_S = 10; // seconds on the register after clearing a line
 
-export const SPECIALIST: Record<ProblemKind, Role> = {
-  geyser: 'plumber', foam: 'plumber', fire: 'chef', gulls: 'security', cannon: 'security', line: 'intern',
-};
+const PLAY_PHASES: readonly Phase[] = ['pregame', 'q1', 'q2', 'half', 'q3', 'q4'];
 
 export const PROBLEM_TITLE: Record<ProblemKind, string> = {
   geyser: 'BATHROOM GEYSER', fire: 'GRILL FIRE', gulls: 'SEAGULL RAID', foam: 'TAP BLOWOUT',
@@ -58,6 +63,8 @@ export interface Facility {
 export interface Problem {
   id: number;
   kind: ProblemKind;
+  size: Size;
+  escalateIn: number; // seconds until small trouble turns big (Task 7)
   facilityId: number | null;
   sectionId: number | null; // cannon target
   x: number;
@@ -67,38 +74,20 @@ export interface Problem {
   progress: number; // 0..1 while a staffer works it
 }
 
-export interface Staff {
-  id: number;
-  role: Role;
-  name: string;
-  state: 'bench' | 'run' | 'work' | 'back';
-  x: number;
-  z: number;
-  tx: number;
-  tz: number;
-  problemId: number | null;
-  speed: number;
-  workT: number; // seconds left on register duty
-  facilityId: number | null;
-}
-
 export type SimEvent =
   | { type: 'phase'; phase: Phase }
   | { type: 'score'; team: Team; kind: 'TD' | 'FG' }
   | { type: 'problem'; id: number; kind: ProblemKind }
-  | { type: 'fixed'; id: number; kind: ProblemKind; x: number; z: number; specialist: boolean }
-  | { type: 'assigned'; staffId: number; problemId: number }
+  | { type: 'fixed'; id: number; kind: ProblemKind; size: Size; staffId: number; x: number; z: number; specialist: boolean }
+  | { type: 'assigned'; staffId: number; problemId: number; loud: boolean }
   | { type: 'arrived'; staffId: number }
+  | { type: 'moved'; staffId: number; postId: string }
+  | { type: 'levelup'; staffId: number; level: number }
+  | { type: 'specialty'; staffId: number; kind: XpKind }
+  | { type: 'quirk'; staffId: number; quirk: QuirkId }
   | { type: 'gaveup'; sectionId: number }
   | { type: 'relocated' }
   | { type: 'final'; stars: number };
-
-const ROLES: { role: Role; name: string; speed: number }[] = [
-  { role: 'plumber', name: 'PLUMBER', speed: 46 },
-  { role: 'chef', name: 'CHEF', speed: 46 },
-  { role: 'security', name: 'SECURITY', speed: 46 },
-  { role: 'intern', name: 'INTERN', speed: 64 },
-];
 
 export class Sim {
   r: Rng;
@@ -113,7 +102,9 @@ export class Sim {
   sections: Section[];
   facilities: Facility[];
   problems: Problem[] = [];
-  staff: Staff[];
+  staff: StaffMember[] = [];
+  infra: Infra;
+  pressure: number;
   events: SimEvent[] = [];
   stars = 0;
   served = 0;
@@ -122,8 +113,12 @@ export class Sim {
   private nextProblemId = 1;
   private spawnT = 9;
   private scoredDrives = 0;
+  private lastHomeTD = -Infinity; // sim time of the last home touchdown
+  private spot: number[] = []; // standing-spot index each staffer holds at its post
+  /** Test-only: overrides refixChance when set (read by the refix roll from Task 7). */
+  debugRefixChance?: number;
 
-  constructor(seed: number) {
+  constructor(seed: number, opts: { preset?: Preset; pressure?: number } = {}) {
     this.seed = seed;
     this.r = mulberry32(seed * 7919 + 13);
     this.script = rollGameScript(seed);
@@ -133,13 +128,25 @@ export class Sim {
     this.facilities = FACILITIES.map((def) => ({
       def, queue: [], serving: null, progress: 0, boost: 0, problemId: null, served: 0,
     }));
-    this.staff = ROLES.map((r, id) => ({
-      id, role: r.role, name: r.name, state: 'bench', x: STAFF_ROOM.x, z: STAFF_ROOM.z,
-      tx: STAFF_ROOM.x, tz: STAFF_ROOM.z, problemId: null, speed: r.speed, workT: 0, facilityId: null,
-    }));
+    // PRESETS are shared module state: copy what we take.
+    const preset = opts.preset ?? presetById('rookies');
+    this.pressure = opts.pressure ?? 1;
+    this.infra = cloneInfra(preset.infra);
+    preset.crew.forEach((c, id) => {
+      const m = makeStaff(id, { ...c, xp: c.xp && { ...c.xp }, quirks: c.quirks && [...c.quirks] });
+      this.staff.push(m);
+      this.claimSpot(m, postById(m.postId));
+      m.x = m.tx;
+      m.z = m.tz;
+    });
   }
 
   start() {
+    for (const s of this.staff) {
+      s.game.halfFixes = 0;
+      s.game.distance = 0;
+      s.game.closeQ4Posted = 0;
+    }
     this.phase = 'pregame';
     this.events.push({ type: 'phase', phase: 'pregame' });
   }
@@ -215,34 +222,104 @@ export class Sim {
     return !!p && p.kind !== 'line';
   }
 
-  // ---- player action ----
+  private get inPlay(): boolean {
+    return PLAY_PHASES.includes(this.phase);
+  }
+
+  private fixCtx(): FixContext {
+    return { phase: this.phase, closeQ4: this.closeQ4 };
+  }
+
+  // ---- player commands ----
+  /** Title screen only: teleport a staffer to a post's next free standing spot. */
+  setPost(staffId: number, postId: string): boolean {
+    const s = this.staff[staffId];
+    const post = POSTS.find((p) => p.id === postId);
+    if (!s || !post || this.phase !== 'title') return false;
+    this.claimSpot(s, post);
+    s.x = s.tx;
+    s.z = s.tz;
+    s.state = 'posted';
+    return true;
+  }
+
+  /** During play: walk an idle (posted or moving) staffer to a post. */
+  moveTo(staffId: number, postId: string): boolean {
+    const s = this.staff[staffId];
+    const post = POSTS.find((p) => p.id === postId);
+    if (!s || !post || !this.canAssign(staffId)) return false;
+    this.claimSpot(s, post);
+    s.state = 'move';
+    this.events.push({ type: 'moved', staffId, postId });
+    return true;
+  }
+
   canAssign(staffId: number): boolean {
     const s = this.staff[staffId];
-    return !!s && (s.state === 'bench' || s.state === 'back');
+    return !!s && (s.state === 'posted' || s.state === 'move') && this.inPlay;
   }
 
   assign(staffId: number, problemId: number): boolean {
     const s = this.staff[staffId];
     const p = this.problems.find((p) => p.id === problemId);
     if (!s || !p || p.staffId != null || !this.canAssign(staffId)) return false;
-    if (this.phase === 'final' || this.phase === 'relocated') return false;
     p.staffId = s.id;
     s.problemId = p.id;
-    s.state = 'run';
+    s.state = 'run'; // stands still until hesitate counts down, then runs
+    s.hesitate = hesitation(s.quirks, KIND_OF[p.kind], this.fixCtx());
     s.tx = p.x;
     s.tz = p.z;
-    this.events.push({ type: 'assigned', staffId, problemId });
+    this.events.push({ type: 'assigned', staffId, problemId, loud: s.quirks.includes('loudmouth') });
     return true;
+  }
+
+  /** Seconds until this staffer would have the problem fixed: run + hesitation + fix. Lines clear on arrival. */
+  etaTo(staffId: number, problemId: number): number {
+    const s = this.staff[staffId];
+    const p = this.problems.find((q) => q.id === problemId);
+    if (!s || !p) return Infinity;
+    const kind = KIND_OF[p.kind];
+    const ctx = this.fixCtx();
+    const fix = p.kind === 'line' ? 0 : fixSeconds(s, kind, p.size, ctx);
+    return dist(s.x, s.z, p.x, p.z) / runSpeed(s) + hesitation(s.quirks, kind, ctx) + fix;
+  }
+
+  // The lowest standing-spot index at the post that no other staffer posted there holds.
+  private claimSpot(s: StaffMember, post: Post) {
+    const taken = new Set(this.staff.filter((o) => o !== s && o.postId === post.id).map((o) => this.spot[o.id]));
+    let i = 0;
+    while (taken.has(i)) i++;
+    s.postId = post.id;
+    this.spot[s.id] = i;
+    const at = standingSpot(post, i);
+    s.tx = at.x;
+    s.tz = at.z;
+  }
+
+  // ---- test-only hooks: never called by game code ----
+  /** Test-only: hand-place trouble. A cannon targets the facility's section. */
+  debugAddProblem(kind: ProblemKind, facilityId: number, size: Size): Problem {
+    if (kind === 'cannon') return this.addProblem('cannon', null, FACILITIES[facilityId].sectionId, size);
+    return this.addProblem(kind, this.facilities[facilityId], null, size);
+  }
+
+  /** Test-only: remove trouble with no fix, no xp. */
+  debugResolve(problemId: number) {
+    const p = this.problems.find((q) => q.id === problemId);
+    if (p) this.removeProblem(p);
   }
 
   // ---- tick ----
   tick(dt = TICK) {
-    if (this.phase === 'title' || this.phase === 'final' || this.phase === 'relocated') return;
+    if (!this.inPlay) return;
     this.time += dt;
     const ph = this.phaseAt(this.time);
     if (ph !== this.phase) {
+      const ended = this.phase;
+      const wasCloseQ4 = this.closeQ4; // read before the phase flips
       this.phase = ph;
       this.events.push({ type: 'phase', phase: ph });
+      if (ended === 'half' || ended === 'q4') this.phaseEnded(ended, wasCloseQ4);
       if (ph === 'final') return this.finish();
     }
     this.tickScore();
@@ -258,7 +335,13 @@ export class Sim {
     }
   }
 
+  private phaseEnded(ended: Phase, closeQ4: boolean) {
+    for (const s of this.staff) this.quirk(s, earnAtPhaseEnd(s, ended, { closeQ4, roll: this.r() }));
+  }
+
   private finish() {
+    const m = marathonerOf(this.staff);
+    if (m != null && addQuirk(this.staff[m], 'marathoner')) this.quirk(this.staff[m], 'marathoner');
     let stars = 1;
     if (this.mood >= 45) stars++;
     if (this.mood >= 70 && this.revenue >= REVENUE_TARGET) stars++;
@@ -277,6 +360,7 @@ export class Sim {
       const kind = d.result as 'TD' | 'FG';
       this.events.push({ type: 'score', team: d.team, kind });
       if (d.team === 'home') {
+        if (kind === 'TD') this.lastHomeTD = this.time;
         this.gain(kind === 'TD' ? 6 : 3);
         this.excitement = 1;
       } else {
@@ -389,9 +473,10 @@ export class Sim {
     }
   }
 
-  private addProblem(kind: ProblemKind, f: Facility | null, sectionId: number | null = null) {
+  // Until Task 7's sized spawner, all game trouble is big (prototype-1 behavior).
+  private addProblem(kind: ProblemKind, f: Facility | null, sectionId: number | null = null, size: Size = 'big') {
     const p: Problem = {
-      id: this.nextProblemId++, kind, facilityId: f ? f.def.id : null, sectionId,
+      id: this.nextProblemId++, kind, size, escalateIn: 0, facilityId: f ? f.def.id : null, sectionId,
       x: f ? f.def.x : CANNON.x, z: f ? f.def.z : CANNON.z, age: 0, staffId: null, progress: 0,
     };
     this.problems.push(p);
@@ -444,56 +529,96 @@ export class Sim {
     if (p.facilityId != null && this.facilities[p.facilityId].problemId === p.id) this.facilities[p.facilityId].problemId = null;
   }
 
-  private fixTime(s: Staff, p: Problem) {
-    if (SPECIALIST[p.kind] === s.role) return 2.0;
-    return s.role === 'intern' ? 6.0 : 5.0;
-  }
-
   private tickStaff(dt: number) {
+    const close = this.closeQ4;
     for (const s of this.staff) {
-      if (s.state === 'run' || s.state === 'back') {
-        const dx = s.tx - s.x, dz = s.tz - s.z;
-        const d = Math.hypot(dx, dz);
-        const step = s.speed * dt;
-        if (d <= step) {
-          s.x = s.tx;
-          s.z = s.tz;
-          if (s.state === 'run') {
-            s.state = 'work';
-            this.events.push({ type: 'arrived', staffId: s.id });
-            const p = this.problems.find((p) => p.id === s.problemId);
-            if (p && p.kind === 'line') {
-              const f = this.facilities[p.facilityId!];
-              s.workT = s.role === 'intern' ? 12 : 8;
-              s.facilityId = f.def.id;
-              f.boost = s.workT;
-              this.resolve(p, s);
-            }
-          } else {
-            s.state = 'bench';
+      switch (s.state) {
+        case 'posted':
+          if (close && postById(s.postId).kind === 'stand') s.game.closeQ4Posted += dt;
+          break;
+        case 'move':
+          if (this.step(s, dt)) s.state = 'posted';
+          break;
+        case 'run': {
+          const p = this.problemOf(s);
+          if (!p) { // trouble vanished on the way (test hook): post up where we are
+            this.repost(s, s.x, s.z);
+            break;
           }
-        } else {
-          s.x += (dx / d) * step;
-          s.z += (dz / d) * step;
+          const wait = Math.min(s.hesitate, dt);
+          s.hesitate -= wait;
+          if (dt - wait > 0 && this.step(s, dt - wait)) this.arrive(s, p);
+          break;
         }
-      } else if (s.state === 'work') {
-        if (s.problemId != null) {
-          const p = this.problems.find((p) => p.id === s.problemId);
-          if (!p) {
-            this.sendBack(s);
-            continue;
-          }
-          p.progress += dt / this.fixTime(s, p);
-          if (p.progress >= 1) {
-            this.resolve(p, s);
-            this.sendBack(s);
-          }
-        } else {
-          s.workT -= dt;
-          if (s.workT <= 0) this.sendBack(s);
-        }
+        case 'work':
+          this.tickWork(s, dt);
+          break;
       }
     }
+  }
+
+  // Moves toward (tx, tz) at run speed. True on arrival.
+  private step(s: StaffMember, dt: number): boolean {
+    const dx = s.tx - s.x, dz = s.tz - s.z;
+    const d = Math.hypot(dx, dz);
+    const max = runSpeed(s) * dt;
+    if (d <= max) {
+      s.x = s.tx;
+      s.z = s.tz;
+      s.game.distance += d;
+      return true;
+    }
+    s.x += (dx / d) * max;
+    s.z += (dz / d) * max;
+    s.game.distance += max;
+    return false;
+  }
+
+  private problemOf(s: StaffMember): Problem | undefined {
+    return s.problemId == null ? undefined : this.problems.find((p) => p.id === s.problemId);
+  }
+
+  private arrive(s: StaffMember, p: Problem) {
+    s.state = 'work';
+    this.events.push({ type: 'arrived', staffId: s.id });
+    this.quirk(s, earnOnArrive(s, { kind: KIND_OF[p.kind], size: p.size, age: p.age }));
+    if (p.kind === 'line') {
+      const f = this.facilities[p.facilityId!];
+      s.workT = LINE_WORK_S;
+      s.facilityId = f.def.id;
+      f.boost = LINE_WORK_S;
+      this.growth(s, awardXp(s, 'service', 1));
+      this.resolve(p, s);
+    }
+  }
+
+  private tickWork(s: StaffMember, dt: number) {
+    if (s.problemId == null) { // on the register after clearing a line
+      s.workT -= dt;
+      if (s.workT <= 0) {
+        s.facilityId = null;
+        this.repost(s, s.x, s.z);
+      }
+      return;
+    }
+    const p = this.problemOf(s);
+    if (!p) {
+      this.repost(s, s.x, s.z);
+      return;
+    }
+    p.progress += dt / fixSeconds(s, KIND_OF[p.kind], p.size, this.fixCtx());
+    if (p.progress >= 1) {
+      this.resolve(p, s);
+      this.repost(s, p.x, p.z);
+    }
+  }
+
+  // After a job: the nearest post becomes theirs and they walk to its next free spot. No staff-room trip.
+  private repost(s: StaffMember, x: number, z: number) {
+    s.problemId = null;
+    s.hesitate = 0;
+    this.claimSpot(s, nearestPost(x, z));
+    s.state = 'move';
   }
 
   // Gains shrink as the crowd gets happier, so mood can't pin at 100.
@@ -501,21 +626,29 @@ export class Sim {
     this.mood += n * (this.mood > 75 ? 0.4 : this.mood > 60 ? 0.7 : 1);
   }
 
-  private resolve(p: Problem, s: Staff) {
+  private resolve(p: Problem, s: StaffMember) {
     this.removeProblem(p);
     this.fixedCount++;
-    const specialist = SPECIALIST[p.kind] === s.role;
-    this.gain(p.kind === 'line' ? 2 : 3);
+    const kind = KIND_OF[p.kind];
+    const specialist = s.specialties.includes(kind);
+    this.gain((p.kind === 'line' ? 2 : 3) + moodBonus(s.quirks));
+    if (this.phase === 'half') s.game.halfFixes++;
     s.problemId = null;
-    this.events.push({ type: 'fixed', id: p.id, kind: p.kind, x: p.x, z: p.z, specialist });
+    this.events.push({ type: 'fixed', id: p.id, kind: p.kind, size: p.size, staffId: s.id, x: p.x, z: p.z, specialist });
+    if (p.kind !== 'line') this.growth(s, awardXp(s, kind, p.size === 'small' ? 1 : 3)); // lines pay on arrival
+    this.quirk(s, earnOnFix(s, { kind, size: p.size, secondsSinceHomeTD: this.time - this.lastHomeTD }));
   }
 
-  private sendBack(s: Staff) {
-    s.state = 'back';
-    s.problemId = null;
-    s.facilityId = null;
-    s.tx = STAFF_ROOM.x;
-    s.tz = STAFF_ROOM.z;
+  private growth(s: StaffMember, gs: Growth[]) {
+    for (const g of gs) {
+      this.events.push(g.type === 'levelup'
+        ? { type: 'levelup', staffId: s.id, level: g.level }
+        : { type: 'specialty', staffId: s.id, kind: g.kind });
+    }
+  }
+
+  private quirk(s: StaffMember, q: QuirkId | null) {
+    if (q) this.events.push({ type: 'quirk', staffId: s.id, quirk: q });
   }
 
   drainEvents(): SimEvent[] {
@@ -531,16 +664,15 @@ export class Sim {
   }
 }
 
-// A decent player, for headless balancing and the ?bot=1 verification run.
+// A decent player, for headless balancing and the ?bot=1 verification run. (Task 8 moves and rewrites this.)
 export function botAct(sim: Sim, lazy = false) {
   if (lazy) return;
   const open = sim.problems.filter((p) => p.staffId == null).sort((a, b) => b.age - a.age);
   for (const p of open) {
     const avail = sim.staff.filter((s) => sim.canAssign(s.id));
     if (!avail.length) return;
-    const spec = avail.find((s) => s.role === SPECIALIST[p.kind]);
-    const pick2 = spec ?? (p.kind === 'line' ? avail[0] : avail.find((s) => s.role !== 'intern') ?? avail[0]);
     if (p.age < 1.2) continue; // human reaction time
+    const pick2 = avail.find((s) => s.specialties.includes(KIND_OF[p.kind])) ?? avail[0];
     sim.assign(pick2.id, p.id);
   }
 }

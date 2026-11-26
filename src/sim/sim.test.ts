@@ -1,0 +1,349 @@
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
+import { Sim, botAct, TICK, type SimEvent, type Phase } from './sim.ts';
+import { postById, nearestPost, standingSpot } from './posts.ts';
+import { presetById, type Preset } from './presets.ts';
+import { dist } from './layout.ts';
+
+// Ticks until pred() holds, collecting every event on the way. Throws after maxS sim seconds.
+function tickUntil(sim: Sim, pred: () => boolean, maxS = 60, out: SimEvent[] = []): SimEvent[] {
+  for (let i = 0; !pred(); i++) {
+    if (i > maxS / TICK) throw new Error('tickUntil timed out');
+    sim.tick(TICK);
+    out.push(...sim.drainEvents());
+  }
+  return out;
+}
+
+// Ticks with the crowd's mood held steady, so a long hands-off run can't relocate the team.
+function advanceTo(sim: Sim, phase: Phase, out: SimEvent[] = [], each?: () => void): SimEvent[] {
+  return tickUntil(sim, () => { sim.mood = 60; each?.(); return sim.phase === phase; }, 400, out);
+}
+
+const fixedOf = (events: SimEvent[], id: number) => events.some(e => e.type === 'fixed' && e.id === id);
+
+test('setPost works on the title screen and is refused after start()', () => {
+  const sim = new Sim(1);
+  const dee = sim.staff[1];
+  assert.equal(sim.setPost(1, 'N109'), true);
+  assert.equal(dee.postId, 'N109');
+  // Lil Ricky already holds N109's center spot, so Dee takes the next one.
+  const spot = standingSpot(postById('N109'), 1);
+  assert.deepEqual([dee.x, dee.z, dee.tx, dee.tz], [spot.x, spot.z, spot.x, spot.z]);
+  assert.equal(sim.setPost(1, 'NOPE'), false);
+  sim.start();
+  assert.equal(sim.setPost(1, 'W101'), false);
+  assert.equal(dee.postId, 'N109');
+});
+
+test('two moveTo calls to E106 end at standing spots at least 2 apart', () => {
+  const sim = new Sim(1);
+  assert.equal(sim.moveTo(0, 'E106'), false); // not during the title screen
+  sim.start();
+  assert.equal(sim.moveTo(0, 'E106'), true);
+  assert.equal(sim.moveTo(1, 'E106'), true);
+  assert.deepEqual(sim.drainEvents().filter(e => e.type === 'moved'), [
+    { type: 'moved', staffId: 0, postId: 'E106' },
+    { type: 'moved', staffId: 1, postId: 'E106' },
+  ]);
+  assert.equal(sim.staff[0].state, 'move');
+  tickUntil(sim, () => sim.staff[0].state === 'posted' && sim.staff[1].state === 'posted');
+  const [sal, dee, marco] = sim.staff;
+  assert.equal(sal.postId, 'E106');
+  assert.equal(dee.postId, 'E106');
+  assert.ok(dist(sal.x, sal.z, dee.x, dee.z) >= 2);
+  assert.ok(dist(sal.x, sal.z, marco.x, marco.z) >= 2);
+  assert.ok(dist(dee.x, dee.z, marco.x, marco.z) >= 2);
+});
+
+test('Big Sal and Lv1 Dee: etaTo a big geyser at W104, and the real fix matches it', () => {
+  const sim = new Sim(1);
+  sim.start();
+  const p = sim.debugAddProblem('geyser', 3, 'big');
+  const [sal, dee] = sim.staff;
+  const salEta = dist(sal.x, sal.z, p.x, p.z) / 46 + 2.5;
+  const deeEta = dist(dee.x, dee.z, p.x, p.z) / 34 + 9;
+  assert.ok(Math.abs(sim.etaTo(0, p.id) - salEta) < 1e-9);
+  assert.ok(Math.abs(sim.etaTo(1, p.id) - deeEta) < 1e-9);
+  const t0 = sim.time;
+  assert.equal(sim.assign(1, p.id), true);
+  const ev: SimEvent[] = [];
+  tickUntil(sim, () => fixedOf(ev, p.id), 60, ev);
+  assert.ok(Math.abs(sim.time - t0 - deeEta) < 3 * TICK);
+});
+
+test('after a job the staffer posts at the nearest post and never heads for STAFF', () => {
+  const sim = new Sim(1);
+  sim.start();
+  const p = sim.debugAddProblem('geyser', 3, 'big');
+  const dee = sim.staff[1];
+  assert.equal(dee.postId, 'STAFF');
+  assert.equal(sim.assign(1, p.id), true);
+  const room = postById('STAFF');
+  const ev: SimEvent[] = [];
+  tickUntil(sim, () => fixedOf(ev, p.id), 60, ev);
+  tickUntil(sim, () => {
+    assert.ok(dist(dee.tx, dee.tz, room.x, room.z) > 20, 'heading for the staff room');
+    return dee.state === 'posted';
+  });
+  assert.equal(dee.postId, nearestPost(p.x, p.z).id);
+  assert.equal(dee.postId, 'W104');
+  assert.ok(dist(dee.x, dee.z, p.x, p.z) < 3);
+});
+
+test('Dee resolving two big geysers emits one specialty event, plumbing', () => {
+  const sim = new Sim(1);
+  sim.start();
+  const ev: SimEvent[] = [];
+  for (let n = 0; n < 2; n++) {
+    const p = sim.debugAddProblem('geyser', 3, 'big');
+    assert.equal(sim.assign(1, p.id), true);
+    tickUntil(sim, () => fixedOf(ev, p.id), 60, ev);
+  }
+  assert.deepEqual(ev.filter(e => e.type === 'specialty'), [{ type: 'specialty', staffId: 1, kind: 'plumbing' }]);
+  assert.deepEqual(ev.filter(e => e.type === 'levelup'), [{ type: 'levelup', staffId: 1, level: 2 }]);
+  assert.equal(sim.staff[1].xp.plumbing, 6);
+});
+
+test('an assigned staffer cannot be assigned again until posted or moving', () => {
+  const sim = new Sim(1);
+  sim.start();
+  const p1 = sim.debugAddProblem('geyser', 3, 'big');
+  const p2 = sim.debugAddProblem('fire', 0, 'big');
+  const sal = sim.staff[0];
+  assert.equal(sim.assign(0, p1.id), true);
+  assert.equal(sal.state, 'run');
+  assert.equal(sim.canAssign(0), false);
+  assert.equal(sim.assign(0, p2.id), false);
+  assert.equal(sim.moveTo(0, 'NW'), false);
+  tickUntil(sim, () => sal.state === 'work');
+  assert.equal(sim.assign(0, p2.id), false);
+  tickUntil(sim, () => sal.state === 'move' || sal.state === 'posted');
+  assert.equal(sim.canAssign(0), true);
+  assert.equal(sim.assign(0, p2.id), true);
+});
+
+test('assign returns false for a problem someone else already has', () => {
+  const sim = new Sim(1);
+  const p = sim.debugAddProblem('geyser', 3, 'big');
+  assert.equal(sim.canAssign(0), false); // title screen
+  assert.equal(sim.assign(0, p.id), false);
+  sim.start();
+  assert.equal(sim.assign(0, p.id), true);
+  assert.equal(sim.assign(1, p.id), false);
+  assert.equal(p.staffId, 0);
+  assert.equal(sim.staff[1].state, 'posted');
+  assert.equal(sim.assign(1, 9999), false);
+});
+
+test('the sim copies its preset: crew and infra are its own', () => {
+  const sim = new Sim(1);
+  assert.equal(sim.pressure, 1);
+  assert.deepEqual(sim.staff.map(s => s.name), ['Big Sal', 'Dee', 'Marco Two-Mops', 'Lil Ricky']);
+  sim.infra.wear[0] = 'failing';
+  sim.infra.systems.plumbing = 3;
+  sim.staff[0].quirks.push('loudmouth');
+  sim.staff[0].xp.plumbing = 99;
+  const rookies = presetById('rookies');
+  assert.equal(rookies.infra.wear[0], 'worn');
+  assert.equal(rookies.infra.systems.plumbing, 1);
+  assert.deepEqual(rookies.crew[0].quirks, ['hums']);
+  assert.deepEqual(rookies.crew[0].xp, { plumbing: 10 });
+  assert.deepEqual(new Sim(1).staff[0].quirks, ['hums']);
+  const deep = new Sim(2, { preset: presetById('deepBench'), pressure: 2 });
+  assert.equal(deep.staff.length, 6);
+  assert.equal(deep.infra.wear[1], 'failing');
+  assert.equal(deep.pressure, 2);
+});
+
+test('crew sharing a post start on separate standing spots', () => {
+  const preset: Preset = { ...presetById('rookies'), crew: [{ name: 'A', postId: 'NW' }, { name: 'B', postId: 'NW' }] };
+  const sim = new Sim(1, { preset });
+  const nw = postById('NW');
+  assert.deepEqual([sim.staff[0].x, sim.staff[0].z], [nw.x, nw.z]);
+  const s1 = standingSpot(nw, 1);
+  assert.deepEqual([sim.staff[1].x, sim.staff[1].z], [s1.x, s1.z]);
+});
+
+test('assigned carries loud; fixed carries staffId and size; small +1 xp, big +3', () => {
+  const sim = new Sim(1);
+  sim.start();
+  const small = sim.debugAddProblem('fire', 0, 'small');
+  assert.equal(sim.assign(3, small.id), true); // Lil Ricky, loudmouth
+  assert.deepEqual(sim.drainEvents().find(e => e.type === 'assigned'), { type: 'assigned', staffId: 3, problemId: small.id, loud: true });
+  const ev = tickUntil(sim, () => !sim.problems.includes(small));
+  const fx = ev.find(e => e.type === 'fixed');
+  assert.ok(fx && fx.type === 'fixed');
+  assert.equal(fx.staffId, 3);
+  assert.equal(fx.size, 'small');
+  assert.equal(sim.staff[3].xp.grills, 1);
+  const big = sim.debugAddProblem('foam', 4, 'big');
+  assert.equal(sim.assign(2, big.id), true); // Marco
+  const ev2 = tickUntil(sim, () => !sim.problems.includes(big));
+  const fx2 = ev2.find(e => e.type === 'fixed');
+  assert.ok(fx2 && fx2.type === 'fixed' && fx2.size === 'big' && fx2.staffId === 2);
+  assert.equal(sim.staff[2].xp.taps, 3);
+});
+
+test('a quiet staffer is assigned without the loud flag', () => {
+  const sim = new Sim(1);
+  sim.start();
+  const p = sim.debugAddProblem('foam', 4, 'big');
+  sim.assign(2, p.id);
+  assert.deepEqual(sim.drainEvents().find(e => e.type === 'assigned'), { type: 'assigned', staffId: 2, problemId: p.id, loud: false });
+});
+
+test('lines: arrival boosts the stand for 10 s and pays 1 service xp, then the staffer posts there', () => {
+  const sim = new Sim(1);
+  sim.start();
+  const p = sim.debugAddProblem('line', 6, 'big');
+  const dee = sim.staff[1];
+  assert.equal(sim.assign(1, p.id), true);
+  const ev = tickUntil(sim, () => dee.state === 'work');
+  assert.ok(ev.some(e => e.type === 'arrived' && e.staffId === 1));
+  assert.ok(fixedOf(ev, p.id));
+  assert.ok(Math.abs(dee.workT - 10) < 1e-9);
+  assert.ok(Math.abs(sim.facilities[6].boost - 10) < 1e-9);
+  assert.equal(dee.xp.service, 1);
+  tickUntil(sim, () => dee.state === 'posted', 15);
+  assert.equal(dee.postId, nearestPost(p.x, p.z).id);
+  assert.equal(dee.xp.service, 1);
+});
+
+test('hesitation: state is run at once, and the staffer starts moving once it counts down', () => {
+  const sim = new Sim(1);
+  sim.start();
+  const p = sim.debugAddProblem('gulls', 0, 'big');
+  const dee = sim.staff[1];
+  const calm = sim.etaTo(1, p.id);
+  dee.quirks.push('afraidOfBirds');
+  assert.ok(Math.abs(sim.etaTo(1, p.id) - calm - 2) < 1e-9);
+  assert.equal(sim.assign(1, p.id), true);
+  assert.equal(dee.state, 'run');
+  assert.equal(dee.hesitate, 2);
+  const x0 = dee.x, z0 = dee.z;
+  for (let i = 0; i < 59; i++) sim.tick(TICK);
+  assert.deepEqual([dee.x, dee.z], [x0, z0]);
+  sim.tick(TICK);
+  sim.tick(TICK);
+  assert.ok(dist(dee.x, dee.z, x0, z0) > 0);
+});
+
+test('game counters reset on start(); distance accumulates while moving', () => {
+  const sim = new Sim(1);
+  sim.staff[0].game.distance = 99;
+  sim.staff[0].game.halfFixes = 5;
+  sim.staff[0].game.closeQ4Posted = 3;
+  sim.start();
+  assert.deepEqual(sim.staff[0].game, { halfFixes: 0, distance: 0, closeQ4Posted: 0 });
+  const dee = sim.staff[1];
+  const from = { x: dee.x, z: dee.z };
+  sim.moveTo(1, 'NW');
+  tickUntil(sim, () => dee.state === 'posted');
+  assert.ok(Math.abs(dee.game.distance - dist(from.x, from.z, dee.x, dee.z)) < 1e-6);
+});
+
+test('closeQ4Posted grows only for staff posted at a stand during a close Q4', () => {
+  const sim = new Sim(1);
+  sim.start();
+  advanceTo(sim, 'q4');
+  assert.equal(sim.staff[0].game.closeQ4Posted, 0);
+  sim.score.home = sim.score.away;
+  for (let i = 0; i < 30; i++) sim.tick(TICK);
+  assert.ok(Math.abs(sim.staff[0].game.closeQ4Posted - 1) < 1e-6); // Big Sal at W103
+  assert.equal(sim.staff[1].game.closeQ4Posted, 0); // Dee in the staff room
+});
+
+test('three halftime fixes earn Halftime Hero when the half ends', () => {
+  const sim = new Sim(1);
+  sim.start();
+  advanceTo(sim, 'half');
+  const sal = sim.staff[0];
+  for (let n = 0; n < 3; n++) {
+    const p = sim.debugAddProblem('geyser', 3, 'small');
+    assert.equal(sim.assign(0, p.id), true);
+    const ev: SimEvent[] = [];
+    tickUntil(sim, () => { sim.mood = 60; return fixedOf(ev, p.id); }, 20, ev);
+    tickUntil(sim, () => sim.canAssign(0));
+  }
+  assert.equal(sal.game.halfFixes, 3);
+  assert.equal(sim.phase, 'half');
+  const ev = advanceTo(sim, 'q3');
+  assert.deepEqual(ev.filter(e => e.type === 'quirk'), [{ type: 'quirk', staffId: 0, quirk: 'halftimeHero' }]);
+  assert.ok(sal.quirks.includes('halftimeHero'));
+});
+
+test('a fix within 4 s of a home touchdown earns Fan Favorite', () => {
+  const sim = new Sim(1);
+  sim.start();
+  const homeTD = (e: SimEvent) => e.type === 'score' && e.team === 'home' && e.kind === 'TD';
+  const ev: SimEvent[] = [];
+  tickUntil(sim, () => { sim.mood = 60; return ev.some(homeTD); }, 400, ev);
+  const p = sim.debugAddProblem('foam', 2, 'small'); // Sal's own stand
+  assert.equal(sim.assign(0, p.id), true);
+  const after: SimEvent[] = [];
+  tickUntil(sim, () => fixedOf(after, p.id), 4, after);
+  assert.ok(after.some(e => e.type === 'quirk' && e.staffId === 0 && e.quirk === 'fanFavorite'));
+});
+
+test('Fan Favorite lifts mood on each fix', () => {
+  const run = (fan: boolean) => {
+    const sim = new Sim(1);
+    if (fan) sim.staff[0].quirks.push('fanFavorite');
+    sim.start();
+    const p = sim.debugAddProblem('geyser', 3, 'small');
+    sim.assign(0, p.id);
+    const ev: SimEvent[] = [];
+    tickUntil(sim, () => fixedOf(ev, p.id), 10, ev);
+    return sim.mood;
+  };
+  assert.ok(run(true) - run(false) > 0.3);
+});
+
+test('the farthest runner earns Marathoner at the final whistle', () => {
+  const sim = new Sim(1);
+  sim.start();
+  const dee = sim.staff[1];
+  const ev = advanceTo(sim, 'final', [], () => {
+    if (dee.state === 'posted') sim.moveTo(1, dee.postId === 'NW' ? 'SE' : 'NW');
+  });
+  assert.ok(dee.game.distance >= 400);
+  assert.ok(ev.some(e => e.type === 'quirk' && e.staffId === 1 && e.quirk === 'marathoner'));
+  assert.ok(dee.quirks.includes('marathoner'));
+});
+
+test('debugResolve removes trouble with no xp; the runner reposts at the nearest post', () => {
+  const sim = new Sim(1);
+  sim.start();
+  const p = sim.debugAddProblem('geyser', 3, 'big');
+  const dee = sim.staff[1];
+  sim.assign(1, p.id);
+  for (let i = 0; i < 15; i++) sim.tick(TICK);
+  sim.debugResolve(p.id);
+  assert.ok(!sim.problems.includes(p));
+  sim.tick(TICK);
+  assert.equal(dee.state, 'move');
+  assert.equal(dee.problemId, null);
+  assert.equal(dee.postId, nearestPost(dee.x, dee.z).id);
+  assert.equal(dee.xp.plumbing, 0);
+});
+
+test('every spawned problem is big for now', () => {
+  const sim = new Sim(4);
+  sim.start();
+  advanceTo(sim, 'half');
+  assert.ok(sim.problems.length > 0);
+  for (const p of sim.problems) assert.equal(p.size, 'big');
+});
+
+test('botAct still plays a whole game', () => {
+  const sim = new Sim(2);
+  sim.start();
+  for (let i = 0; i < 30 * 400 && sim.phase !== 'final' && sim.phase !== 'relocated'; i++) {
+    botAct(sim);
+    sim.tick(TICK);
+    sim.drainEvents();
+  }
+  assert.ok(sim.phase === 'final' || sim.phase === 'relocated');
+  assert.ok(sim.fixedCount > 0);
+});

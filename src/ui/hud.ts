@@ -2,8 +2,10 @@
 // ink borders, diagonal cuts, hard offset shadows. No HTML UI.
 import { C, hex, TEAM } from '../config.ts';
 import { drawIcon, type IconName } from './icons.ts';
-import { SPECIALIST, type Sim, type ProblemKind, type Role, REVENUE_TARGET } from '../sim/sim.ts';
-import { ROLE_COLOR } from '../render/staffViz.ts';
+import { LINE_WORK_S, type Sim, type ProblemKind, REVENUE_TARGET } from '../sim/sim.ts';
+import { KIND_OF } from '../sim/kinds.ts';
+import { primarySpecialty } from '../sim/staff.ts';
+import { SPEC_COLOR, type Spec } from '../render/staffViz.ts';
 
 const FONT = '"Lilita One", system-ui, sans-serif';
 const INK = hex(C.ink);
@@ -11,9 +13,12 @@ const INK = hex(C.ink);
 export const PROBLEM_ICON: Record<ProblemKind, IconName> = {
   geyser: 'water-splash', foam: 'beer-stein', fire: 'flame', gulls: 'seagull', cannon: 'cannon', line: 'stopwatch',
 };
-export const ROLE_ICON: Record<Role, IconName> = {
-  plumber: 'monkey-wrench', chef: 'chef-toque', security: 'whistle', intern: 'running-shoe',
+export const SPEC_ICON: Record<Spec, IconName> = {
+  plumbing: 'monkey-wrench', grills: 'chef-toque', taps: 'beer-stein', netting: 'whistle',
+  cannon: 'cannon', service: 'running-shoe', generic: 'monkey-wrench',
 };
+// Light token colors take an ink icon; darker ones a cream icon with an ink outline.
+const INK_ICON: ReadonlySet<Spec> = new Set<Spec>(['grills', 'taps', 'service', 'generic']);
 
 export type Screen = 'loading' | 'title' | 'play' | 'final' | 'relocated';
 
@@ -390,16 +395,16 @@ export class Hud {
       const y = g.y - h - 14;
       this.panel(x, y, w, h, hot ? C.gold : C.trouble, 8, 3, 3);
       drawIcon(c, PROBLEM_ICON[g.kind], x + h / 2 + 2, y + h / 2, h * 0.72, hex(C.cream), INK, 2);
-      const role = SPECIALIST[g.kind];
+      const need = KIND_OF[g.kind];
       const rx = x + w - h / 2 - 2;
       c.beginPath();
       c.arc(rx, y + h / 2, h * 0.36, 0, Math.PI * 2);
-      c.fillStyle = hex(ROLE_COLOR[role]);
+      c.fillStyle = hex(SPEC_COLOR[need]);
       c.fill();
       c.lineWidth = 2.5;
       c.strokeStyle = INK;
       c.stroke();
-      drawIcon(c, ROLE_ICON[role], rx, y + h / 2, h * 0.5, role === 'chef' ? INK : hex(C.cream));
+      drawIcon(c, SPEC_ICON[need], rx, y + h / 2, h * 0.5, INK_ICON.has(need) ? INK : hex(C.cream));
       // pointer
       c.beginPath();
       const px = Math.max(x + 10, Math.min(x + w - 10, g.x));
@@ -427,33 +432,35 @@ export class Hud {
     this.panel(bx, by, bw, this.h - this.safe.bottom - 8 - by, C.cream, 12, 5, 3);
     this.panel(bx + 10, by - 12, 92, 24, C.home, 6, 3, 2.5);
     this.text('STAFF', bx + 56, by, 16, C.cream, 'center', 2);
-    const wanted = new Set(tags.filter((g) => !g.assigned).map((g) => SPECIALIST[g.kind]));
+    const wanted = new Set(tags.filter((g) => !g.assigned).map((g) => KIND_OF[g.kind]));
     const c = this.ctx;
     sim.staff.forEach((s, i) => {
       const r = this.tokens[i];
+      if (!r) return; // 4 token slots until Task 10's 6-token bench
+      const spec = primarySpecialty(s);
       const pressed = this.press && this.press.kind === 'token' && this.press.id === i ? this.press.t / 0.18 : 0;
       const dragging = drag && drag.staffId === i;
       const avail = sim.canAssign(i);
       const sq = 1 - pressed * 0.12;
       const w = r.w * (1 + pressed * 0.12), h = r.h * sq;
       const x = r.x + (r.w - w) / 2, y = r.y + (r.h - h);
-      if (avail && wanted.has(s.role) && !dragging) {
+      if (avail && s.specialties.some((k) => wanted.has(k)) && !dragging) {
         const p = 0.5 + 0.5 * Math.sin(t * 8);
         this.panel(x - 5 - p * 2, y - 5 - p * 2, w + 10 + p * 4, h + 10 + p * 4, C.gold, 12, 0, 3);
       }
-      this.panel(x, y, w, h, dragging ? C.concrete : ROLE_COLOR[s.role], 10, 4, 3);
-      if (!dragging) drawIcon(c, ROLE_ICON[s.role], x + w / 2, y + h / 2, h * 0.66, s.role === 'chef' || s.role === 'intern' ? INK : hex(C.cream), s.role === 'chef' || s.role === 'intern' ? undefined : INK, 2);
+      this.panel(x, y, w, h, dragging ? C.concrete : SPEC_COLOR[spec], 10, 4, 3);
+      if (!dragging) drawIcon(c, SPEC_ICON[spec], x + w / 2, y + h / 2, h * 0.66, INK_ICON.has(spec) ? INK : hex(C.cream), INK_ICON.has(spec) ? undefined : INK, 2);
       let label = s.name;
       let lc: number = C.ink;
       if (s.state === 'run') { label = 'RUNNING'; lc = C.home; }
       else if (s.state === 'work') { label = s.problemId == null ? 'ON REGISTER' : 'FIXING'; lc = C.home; }
-      else if (s.state === 'back') { label = 'HEADED BACK'; lc = C.home; }
+      else if (s.state === 'move') { label = 'MOVING'; lc = C.home; }
       if (!avail) {
         c.fillStyle = 'rgba(27,26,46,0.55)';
         this.shapePath(x, y, w, h, 10);
         c.fill();
         if (s.state === 'work') {
-          const p = s.problemId != null ? (sim.problems.find((p) => p.id === s.problemId)?.progress ?? 0) : 1 - s.workT / (s.role === 'intern' ? 12 : 8);
+          const p = s.problemId != null ? (sim.problems.find((p) => p.id === s.problemId)?.progress ?? 0) : 1 - s.workT / LINE_WORK_S;
           c.fillStyle = hex(C.good);
           c.fillRect(x + 6, y + h - 12, (w - 12) * Math.min(1, p), 6);
         }
@@ -463,13 +470,13 @@ export class Hud {
   }
 
   private dragGhost(sim: Sim, d: DragState) {
-    const s = sim.staff[d.staffId];
+    const spec = primarySpecialty(sim.staff[d.staffId]);
     const size = 64;
     const x = d.x - size / 2, y = d.y - 70 - size / 2;
     // go see-through over a target so the trouble tag stays readable
     this.ctx.globalAlpha = d.target != null ? 0.55 : 1;
-    this.panel(x, y, size, size - 6, ROLE_COLOR[s.role], 10, 6, 3);
-    drawIcon(this.ctx, ROLE_ICON[s.role], d.x, y + (size - 6) / 2, 42, s.role === 'chef' || s.role === 'intern' ? INK : hex(C.cream));
+    this.panel(x, y, size, size - 6, SPEC_COLOR[spec], 10, 6, 3);
+    drawIcon(this.ctx, SPEC_ICON[spec], d.x, y + (size - 6) / 2, 42, INK_ICON.has(spec) ? INK : hex(C.cream));
     this.ctx.globalAlpha = 1;
     if (d.target == null) this.text('DRAG ONTO TROUBLE', this.w / 2, this.benchTop - 26, 18, C.cream);
   }

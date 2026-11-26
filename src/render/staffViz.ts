@@ -2,33 +2,41 @@ import * as THREE from 'three';
 import { mergeGeometries } from 'three/examples/jsm/utils/BufferGeometryUtils.js';
 import { C } from '../config.ts';
 import { toon, box, shape, addOutline } from './toon.ts';
-import type { Sim, Role } from '../sim/sim.ts';
+import type { Sim } from '../sim/sim.ts';
+import type { XpKind } from '../sim/kinds.ts';
+import { primarySpecialty } from '../sim/staff.ts';
 
-export const ROLE_COLOR: Record<Role, number> = {
-  plumber: C.water,
-  chef: C.cream,
-  security: C.asphalt,
-  intern: C.good,
+// A staffer's look follows their first specialty; no specialty yet = generic coveralls. (Task 9 replaces this with LOOK.)
+export type Spec = XpKind | 'generic';
+
+export const SPEC_COLOR: Record<Spec, number> = {
+  plumbing: C.water,
+  grills: C.cream,
+  taps: C.gold,
+  netting: C.asphalt,
+  cannon: C.home,
+  service: C.good,
+  generic: C.concrete,
 };
 
-function figure(role: Role) {
+function figure(spec: Spec) {
   const parts: THREE.BufferGeometry[] = [];
-  const body = ROLE_COLOR[role];
+  const body = SPEC_COLOR[spec];
   parts.push(box(0.55, 1.2, 0.6, -0.35, 0.6, 0, C.asphalt));
   parts.push(box(0.55, 1.2, 0.6, 0.35, 0.6, 0, C.asphalt));
   parts.push(box(1.5, 1.6, 0.95, 0, 2.0, 0, body));
   parts.push(box(0.4, 1.3, 0.4, -0.98, 2.1, 0, body));
   parts.push(box(0.4, 1.3, 0.4, 0.98, 2.1, 0, body));
   parts.push(shape(new THREE.IcosahedronGeometry(0.62, 0), C.skinA, 0, 3.3, 0));
-  if (role === 'plumber') {
+  if (spec === 'plumbing') {
     parts.push(box(1.25, 0.4, 1.25, 0, 3.85, 0, C.home));
     parts.push(box(1.0, 0.15, 0.7, 0, 3.7, 0.75, C.home));
-  } else if (role === 'chef') {
+  } else if (spec === 'grills') {
     parts.push(shape(new THREE.CylinderGeometry(0.75, 0.6, 1.4, 6), C.cream, 0, 4.3, 0));
-  } else if (role === 'security') {
+  } else if (spec === 'netting') {
     parts.push(box(1.25, 0.35, 1.25, 0, 3.85, 0, C.ink));
     parts.push(box(0.4, 0.4, 0.1, 0.35, 2.3, 0.5, C.gold));
-  } else {
+  } else if (spec === 'service') {
     parts.push(box(1.2, 0.35, 1.2, 0, 3.85, 0, C.good));
     parts.push(box(0.9, 0.12, 0.9, 0, 3.7, 0.7, C.good));
   }
@@ -44,7 +52,7 @@ export class StaffViz {
     const trailMat = new THREE.MeshBasicMaterial({ color: C.cream, transparent: true, opacity: 0.85 });
     for (const s of sim.staff) {
       const g = new THREE.Group();
-      const m = new THREE.Mesh(figure(s.role), toon(0xffffff, { vertexColors: true }));
+      const m = new THREE.Mesh(figure(primarySpecialty(s)), toon(0xffffff, { vertexColors: true }));
       m.castShadow = true;
       addOutline(m, 2);
       g.add(m);
@@ -70,8 +78,7 @@ export class StaffViz {
   update(sim: Sim, t: number, dt: number) {
     sim.staff.forEach((s, i) => {
       const g = this.figs[i];
-      const moving = s.state === 'run' || s.state === 'back';
-      g.visible = s.state !== 'bench';
+      const moving = (s.state === 'run' && s.hesitate <= 0) || s.state === 'move';
       g.position.set(s.x, 0, s.z);
       const dx = s.tx - s.x, dz = s.tz - s.z;
       if (moving && Math.hypot(dx, dz) > 0.1) g.rotation.y = Math.atan2(dx, dz);
