@@ -1,10 +1,11 @@
 // Game-day simulation. Plain TypeScript, no rendering, fixed tick. Testable headless.
 import { SECTIONS, FACILITIES, STAFF_ROOM, CANNON, dist, type FacilityType, type FacilityDef, type SectionDef } from './layout.ts';
 import { rollGameScript, QUARTER_LEN, PLAY_TIME, pts, type GameScript, type Team, type Drive } from './gameScript.ts';
+import type { ProblemKind } from './kinds.ts';
 import { mulberry32, range, weighted, pick, type Rng } from './rng.ts';
 
 export type Phase = 'title' | 'pregame' | 'q1' | 'q2' | 'half' | 'q3' | 'q4' | 'final' | 'relocated';
-export type ProblemKind = 'geyser' | 'fire' | 'gulls' | 'foam' | 'cannon' | 'line';
+export type { ProblemKind };
 export type Role = 'plumber' | 'chef' | 'security' | 'intern';
 
 export const PREGAME_LEN = 18;

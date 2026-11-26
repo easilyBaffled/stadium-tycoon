@@ -4,7 +4,9 @@
   "description": "",
   "main": "index.js",
   "scripts": {
-    "test": "echo \"Error: no test specified\" && exit 1"
+    "test": "node --test \"src/**/*.test.ts\"",
+    "typecheck": "tsc -p .",
+    "build": "vite build"
   },
   "keywords": [],
   "author": "",
@@ -15,6 +17,7 @@
     "three": "^0.181.0"
   },
   "devDependencies": {
+    "@types/node": "^22.20.7",
     "@types/three": "^0.181.0",
     "puppeteer-core": "^25.18.1",
     "typescript": "^7.0.2",
