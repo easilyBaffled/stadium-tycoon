@@ -8,7 +8,10 @@ export const GHOST_DY = 70;
 export const TAG_R = 92; // a trouble tag catches the ghost within this many px
 export const TAG_LIFT = 30; // a tag's body sits this far above its anchor point
 export const POST_R = 56; // a post marker catches the ghost within this many px
-export const ARM_PX = 16; // the finger must travel this far before a release counts as a drop (a tap is not a drop)
+// A release counts as a drop only once the finger has been lifted this far above the bench's top edge. A lifted
+// token's ghost starts on the STAFF ring and within reach of south-stand trouble, so a tap or a sloppy flick that never
+// leaves the bench must never drop. Deliberate drops near the bench still work: lift off, then come back down.
+export const ARM_CLEAR = 24;
 export const LOST_PX = 24; // after the target vanishes, the finger must move this far before targeting resumes
 
 interface Rect { x: number; y: number; w: number; h: number }
@@ -23,9 +26,7 @@ export interface DragState {
   staffId: number;
   x: number; // finger
   y: number;
-  x0: number; // where the drag started
-  y0: number;
-  armed: boolean;
+  armed: boolean; // the finger has been lifted clear of the bench
   target: DropTarget;
   lost: { x: number; y: number } | null; // set when the target vanished or got taken
 }
@@ -54,7 +55,7 @@ export function dropTarget(x: number, y: number, s: DropScene): DropTarget {
 }
 
 export function startDrag(staffId: number, x: number, y: number): DragState {
-  return { staffId, x, y, x0: x, y0: y, armed: false, target: CANCEL, lost: null };
+  return { staffId, x, y, armed: false, target: CANCEL, lost: null };
 }
 
 /**
@@ -63,7 +64,7 @@ export function startDrag(staffId: number, x: number, y: number): DragState {
  * so a release on its old spot never falls through to a post the player wasn't aiming at.
  */
 export function retarget(d: DragState, s: DropScene, open: (problemId: number) => boolean): void {
-  if (!d.armed && Math.hypot(d.x - d.x0, d.y - d.y0) >= ARM_PX) d.armed = true;
+  if (!d.armed && d.y <= s.bench.y - ARM_CLEAR) d.armed = true;
   if (d.target.kind === 'problem' && !open(d.target.id)) d.lost = { x: d.x, y: d.y };
   if (d.lost && Math.hypot(d.x - d.lost.x, d.y - d.lost.y) >= LOST_PX) d.lost = null;
   d.target = d.armed && !d.lost ? dropTarget(d.x, d.y, s) : CANCEL;
