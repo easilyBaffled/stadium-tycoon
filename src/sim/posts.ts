@@ -20,9 +20,10 @@ export function postById(id: string): Post {
   return p;
 }
 
-export function nearestPost(x: number, z: number): Post {
+export function nearestPost(x: number, z: number, skipRoom = false): Post {
   let best = POSTS[0], bd = Infinity;
   for (const p of POSTS) {
+    if (skipRoom && p.kind === 'room') continue;
     const d = dist(x, z, p.x, p.z);
     if (d < bd) { bd = d; best = p; }
   }

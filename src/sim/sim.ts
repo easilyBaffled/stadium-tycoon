@@ -1,14 +1,14 @@
 // Game-day simulation. Plain TypeScript, no rendering, fixed tick. Testable headless.
 import { SECTIONS, FACILITIES, CANNON, dist, type FacilityType, type FacilityDef, type SectionDef } from './layout.ts';
 import { rollGameScript, QUARTER_LEN, PLAY_TIME, pts, type GameScript, type Team, type Drive } from './gameScript.ts';
-import { KIND_OF, type ProblemKind, type Size, type XpKind } from './kinds.ts';
+import { KIND_OF, FACILITY_KINDS, type ProblemKind, type Size, type XpKind } from './kinds.ts';
 import { mulberry32, range, weighted, pick, type Rng } from './rng.ts';
 import { makeStaff, runSpeed, fixSeconds, awardXp, type StaffMember, type Growth } from './staff.ts';
 import {
-  hesitation, moodBonus, addQuirk, earnOnFix, earnOnArrive, earnAtPhaseEnd, marathonerOf, type FixContext, type QuirkId,
+  hesitation, moodBonus, refixChance, addQuirk, earnOnFix, earnOnArrive, earnAtPhaseEnd, marathonerOf, type FixContext, type QuirkId,
 } from './quirks.ts';
 import { POSTS, postById, nearestPost, standingSpot, type Post } from './posts.ts';
-import { cloneInfra, type Infra } from './infra.ts';
+import { cloneInfra, troubleRate, bigChance, type Infra } from './infra.ts';
 import { presetById, type Preset } from './presets.ts';
 
 export type Phase = 'title' | 'pregame' | 'q1' | 'q2' | 'half' | 'q3' | 'q4' | 'final' | 'relocated';
@@ -20,6 +20,7 @@ export const GAME_LEN = PREGAME_LEN + PLAY_TIME + HALF_LEN;
 export const FANS_PER_PARTY = 8;
 export const REVENUE_TARGET = 30000;
 export const TICK = 1 / 30;
+export const ESCALATE_S = 12; // small trouble left alone turns big after this long
 export const LINE_WORK_S = 10; // seconds on the register after clearing a line
 
 const PLAY_PHASES: readonly Phase[] = ['pregame', 'q1', 'q2', 'half', 'q3', 'q4'];
@@ -64,7 +65,7 @@ export interface Problem {
   id: number;
   kind: ProblemKind;
   size: Size;
-  escalateIn: number; // seconds until small trouble turns big (Task 7)
+  escalateIn: number; // seconds until unassigned small trouble turns big
   facilityId: number | null;
   sectionId: number | null; // cannon target
   x: number;
@@ -78,6 +79,7 @@ export type SimEvent =
   | { type: 'phase'; phase: Phase }
   | { type: 'score'; team: Team; kind: 'TD' | 'FG' }
   | { type: 'problem'; id: number; kind: ProblemKind }
+  | { type: 'escalated'; id: number }
   | { type: 'fixed'; id: number; kind: ProblemKind; size: Size; staffId: number; x: number; z: number; specialist: boolean }
   | { type: 'assigned'; staffId: number; problemId: number; loud: boolean }
   | { type: 'arrived'; staffId: number }
@@ -111,11 +113,11 @@ export class Sim {
   gaveUp = 0;
   fixedCount = 0;
   private nextProblemId = 1;
-  private spawnT = 9;
+  private cannonT = 0;
   private scoredDrives = 0;
   private lastHomeTD = -Infinity; // sim time of the last home touchdown
   private spot: number[] = []; // standing-spot index each staffer holds at its post
-  /** Test-only: overrides refixChance when set (read by the refix roll from Task 7). */
+  /** Test-only: overrides refixChance(quirks) for the Speed Demon refix roll when set. */
   debugRefixChance?: number;
 
   constructor(seed: number, opts: { preset?: Preset; pressure?: number } = {}) {
@@ -131,6 +133,7 @@ export class Sim {
     // PRESETS are shared module state: copy what we take.
     const preset = opts.preset ?? presetById('rookies');
     this.pressure = opts.pressure ?? 1;
+    this.cannonT = range(this.r, 40, 60);
     this.infra = cloneInfra(preset.infra);
     preset.crew.forEach((c, id) => {
       const m = makeStaff(id, { ...c, xp: c.xp && { ...c.xp }, quirks: c.quirks && [...c.quirks] });
@@ -299,6 +302,7 @@ export class Sim {
   // ---- test-only hooks: never called by game code ----
   /** Test-only: hand-place trouble. A cannon targets the facility's section. */
   debugAddProblem(kind: ProblemKind, facilityId: number, size: Size): Problem {
+    if (this.facilities[facilityId].problemId != null) throw new Error(`facility ${facilityId} already has trouble`);
     if (kind === 'cannon') return this.addProblem('cannon', null, FACILITIES[facilityId].sectionId, size);
     return this.addProblem(kind, this.facilities[facilityId], null, size);
   }
@@ -473,10 +477,11 @@ export class Sim {
     }
   }
 
-  // Until Task 7's sized spawner, all game trouble is big (prototype-1 behavior).
+  // Small trouble starts a countdown to big; lines and big trouble never escalate.
   private addProblem(kind: ProblemKind, f: Facility | null, sectionId: number | null = null, size: Size = 'big') {
     const p: Problem = {
-      id: this.nextProblemId++, kind, size, escalateIn: 0, facilityId: f ? f.def.id : null, sectionId,
+      id: this.nextProblemId++, kind, size, escalateIn: size === 'small' ? ESCALATE_S : 0,
+      facilityId: f ? f.def.id : null, sectionId,
       x: f ? f.def.x : CANNON.x, z: f ? f.def.z : CANNON.z, age: 0, staffId: null, progress: 0,
     };
     this.problems.push(p);
@@ -485,38 +490,57 @@ export class Sim {
     return p;
   }
 
-  private spawnProblem() {
-    const spectacles = this.problems.filter((p) => p.kind !== 'line');
-    const max = this.phase === 'half' ? 4 : 3;
-    if (spectacles.length >= max) return;
-    for (let tries = 0; tries < 6; tries++) {
-      const kind = weighted<Exclude<ProblemKind, 'line'>>(this.r, { geyser: 0.24, fire: 0.22, gulls: 0.2, foam: 0.16, cannon: 0.18 });
-      if (kind === 'cannon') {
-        if (this.problems.some((p) => p.kind === 'cannon')) continue;
-        const target = pick(this.r, this.sections.filter((s) => s.def.team === 'home' && s.def.side !== 'west'));
-        this.addProblem('cannon', null, target.def.id);
-        return;
+  private spectacleCount(): number {
+    return this.problems.filter((p) => p.kind !== 'line').length;
+  }
+
+  private spectacleCap(): number {
+    return this.phase === 'half' ? 4 : 3;
+  }
+
+  // Each stand without trouble rolls each of its kinds; level, wear and phase set the odds.
+  private spawnStandTrouble(dt: number) {
+    for (const f of this.facilities) {
+      for (const kind of FACILITY_KINDS[f.def.type]) {
+        if (f.problemId != null) break;
+        if (this.spectacleCount() >= this.spectacleCap()) return;
+        const rate = troubleRate(this.infra, f.def.id, kind, this.phase, this.pressure);
+        if (rate <= 0 || this.r() >= rate * dt) continue;
+        this.addProblem(kind, f, null, this.r() < bigChance(this.infra, f.def.id) ? 'big' : 'small');
       }
-      const types: FacilityType[] = kind === 'geyser' ? ['bath'] : kind === 'fire' ? ['dogs'] : kind === 'foam' ? ['beer'] : ['dogs', 'beer'];
-      const options = this.facilities.filter((f) => types.includes(f.def.type) && f.problemId == null);
-      if (!options.length) continue;
-      this.addProblem(kind, pick(this.r, options));
-      return;
     }
+  }
+
+  // The hot dog cannon is a wildcard: its own timer, blind to infra, always starts small.
+  private spawnCannon(dt: number) {
+    this.cannonT -= dt;
+    if (this.cannonT > 0) return;
+    this.cannonT = range(this.r, 40, 60);
+    if (this.pressure <= 0 || this.problems.some((p) => p.kind === 'cannon')) return;
+    if (this.spectacleCount() >= this.spectacleCap()) return;
+    const target = pick(this.r, this.sections.filter((s) => s.def.team === 'home' && s.def.side !== 'west'));
+    this.addProblem('cannon', null, target.def.id, 'small');
   }
 
   private tickProblems(dt: number) {
     if (this.phase !== 'final') {
-      this.spawnT -= dt;
-      if (this.spawnT <= 0) {
-        this.spawnProblem();
-        this.spawnT = this.phase === 'half' ? range(this.r, 4.5, 7) : this.phase === 'q4' ? range(this.r, 8, 11.5) : range(this.r, 9, 13.5);
-      }
+      this.spawnStandTrouble(dt);
+      this.spawnCannon(dt);
     }
     for (let i = this.problems.length - 1; i >= 0; i--) {
       const p = this.problems[i];
       p.age += dt;
-      if (p.kind !== 'line') this.mood -= Math.min(1.3, 0.24 * (1 + p.age / 25)) * dt;
+      if (p.kind !== 'line') {
+        this.mood -= (p.size === 'small' ? 0.08 : Math.min(1.3, 0.24 * (1 + p.age / 25))) * dt;
+      }
+      if (p.size === 'small' && p.kind !== 'line' && p.staffId == null) {
+        p.escalateIn -= dt;
+        if (p.escalateIn <= 0) {
+          p.escalateIn = 0;
+          p.size = 'big';
+          this.events.push({ type: 'escalated', id: p.id });
+        }
+      }
       if (p.kind === 'line' && p.staffId == null) {
         const f = this.facilities[p.facilityId!];
         if (f.queue.length <= 3) this.removeProblem(p);
@@ -617,7 +641,7 @@ export class Sim {
   private repost(s: StaffMember, x: number, z: number) {
     s.problemId = null;
     s.hesitate = 0;
-    this.claimSpot(s, nearestPost(x, z));
+    this.claimSpot(s, nearestPost(x, z, true)); // never the staff room
     s.state = 'move';
   }
 
@@ -637,6 +661,12 @@ export class Sim {
     this.events.push({ type: 'fixed', id: p.id, kind: p.kind, size: p.size, staffId: s.id, x: p.x, z: p.z, specialist });
     if (p.kind !== 'line') this.growth(s, awardXp(s, kind, p.size === 'small' ? 1 : 3)); // lines pay on arrival
     this.quirk(s, earnOnFix(s, { kind, size: p.size, secondsSinceHomeTD: this.time - this.lastHomeTD }));
+    // Speed Demon: sometimes the rush leaves a little mess behind, but never a second problem at one stand.
+    const refix = this.debugRefixChance ?? refixChance(s.quirks);
+    if (p.facilityId != null && p.kind !== 'line' && refix > 0 && this.r() < refix) {
+      const f = this.facilities[p.facilityId];
+      if (f.problemId == null) this.addProblem(p.kind, f, null, 'small');
+    }
   }
 
   private growth(s: StaffMember, gs: Growth[]) {

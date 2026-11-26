@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { Sim, botAct, TICK, type SimEvent, type Phase } from './sim.ts';
+import { Sim, botAct, TICK, ESCALATE_S, type SimEvent, type Phase } from './sim.ts';
 import { postById, nearestPost, standingSpot } from './posts.ts';
 import { presetById, type Preset } from './presets.ts';
 import { dist } from './layout.ts';
@@ -23,7 +23,7 @@ function advanceTo(sim: Sim, phase: Phase, out: SimEvent[] = [], each?: () => vo
 const fixedOf = (events: SimEvent[], id: number) => events.some(e => e.type === 'fixed' && e.id === id);
 
 test('setPost works on the title screen and is refused after start()', () => {
-  const sim = new Sim(1);
+  const sim = new Sim(1, { pressure: 0 });
   const dee = sim.staff[1];
   assert.equal(sim.setPost(1, 'N109'), true);
   assert.equal(dee.postId, 'N109');
@@ -37,7 +37,7 @@ test('setPost works on the title screen and is refused after start()', () => {
 });
 
 test('two moveTo calls to E106 end at standing spots at least 2 apart', () => {
-  const sim = new Sim(1);
+  const sim = new Sim(1, { pressure: 0 });
   assert.equal(sim.moveTo(0, 'E106'), false); // not during the title screen
   sim.start();
   assert.equal(sim.moveTo(0, 'E106'), true);
@@ -57,7 +57,7 @@ test('two moveTo calls to E106 end at standing spots at least 2 apart', () => {
 });
 
 test('Big Sal and Lv1 Dee: etaTo a big geyser at W104, and the real fix matches it', () => {
-  const sim = new Sim(1);
+  const sim = new Sim(1, { pressure: 0 });
   sim.start();
   const p = sim.debugAddProblem('geyser', 3, 'big');
   const [sal, dee] = sim.staff;
@@ -73,7 +73,7 @@ test('Big Sal and Lv1 Dee: etaTo a big geyser at W104, and the real fix matches 
 });
 
 test('after a job the staffer posts at the nearest post and never heads for STAFF', () => {
-  const sim = new Sim(1);
+  const sim = new Sim(1, { pressure: 0 });
   sim.start();
   const p = sim.debugAddProblem('geyser', 3, 'big');
   const dee = sim.staff[1];
@@ -92,7 +92,7 @@ test('after a job the staffer posts at the nearest post and never heads for STAF
 });
 
 test('Dee resolving two big geysers emits one specialty event, plumbing', () => {
-  const sim = new Sim(1);
+  const sim = new Sim(1, { pressure: 0 });
   sim.start();
   const ev: SimEvent[] = [];
   for (let n = 0; n < 2; n++) {
@@ -106,7 +106,7 @@ test('Dee resolving two big geysers emits one specialty event, plumbing', () => 
 });
 
 test('an assigned staffer cannot be assigned again until posted or moving', () => {
-  const sim = new Sim(1);
+  const sim = new Sim(1, { pressure: 0 });
   sim.start();
   const p1 = sim.debugAddProblem('geyser', 3, 'big');
   const p2 = sim.debugAddProblem('fire', 0, 'big');
@@ -124,7 +124,7 @@ test('an assigned staffer cannot be assigned again until posted or moving', () =
 });
 
 test('assign returns false for a problem someone else already has', () => {
-  const sim = new Sim(1);
+  const sim = new Sim(1, { pressure: 0 });
   const p = sim.debugAddProblem('geyser', 3, 'big');
   assert.equal(sim.canAssign(0), false); // title screen
   assert.equal(sim.assign(0, p.id), false);
@@ -158,7 +158,7 @@ test('the sim copies its preset: crew and infra are its own', () => {
 
 test('crew sharing a post start on separate standing spots', () => {
   const preset: Preset = { ...presetById('rookies'), crew: [{ name: 'A', postId: 'NW' }, { name: 'B', postId: 'NW' }] };
-  const sim = new Sim(1, { preset });
+  const sim = new Sim(1, { preset, pressure: 0 });
   const nw = postById('NW');
   assert.deepEqual([sim.staff[0].x, sim.staff[0].z], [nw.x, nw.z]);
   const s1 = standingSpot(nw, 1);
@@ -166,7 +166,7 @@ test('crew sharing a post start on separate standing spots', () => {
 });
 
 test('assigned carries loud; fixed carries staffId and size; small +1 xp, big +3', () => {
-  const sim = new Sim(1);
+  const sim = new Sim(1, { pressure: 0 });
   sim.start();
   const small = sim.debugAddProblem('fire', 0, 'small');
   assert.equal(sim.assign(3, small.id), true); // Lil Ricky, loudmouth
@@ -186,7 +186,7 @@ test('assigned carries loud; fixed carries staffId and size; small +1 xp, big +3
 });
 
 test('a quiet staffer is assigned without the loud flag', () => {
-  const sim = new Sim(1);
+  const sim = new Sim(1, { pressure: 0 });
   sim.start();
   const p = sim.debugAddProblem('foam', 4, 'big');
   sim.assign(2, p.id);
@@ -194,7 +194,7 @@ test('a quiet staffer is assigned without the loud flag', () => {
 });
 
 test('lines: arrival boosts the stand for 10 s and pays 1 service xp, then the staffer posts there', () => {
-  const sim = new Sim(1);
+  const sim = new Sim(1, { pressure: 0 });
   sim.start();
   const p = sim.debugAddProblem('line', 6, 'big');
   const dee = sim.staff[1];
@@ -211,7 +211,7 @@ test('lines: arrival boosts the stand for 10 s and pays 1 service xp, then the s
 });
 
 test('hesitation: state is run at once, and the staffer starts moving once it counts down', () => {
-  const sim = new Sim(1);
+  const sim = new Sim(1, { pressure: 0 });
   sim.start();
   const p = sim.debugAddProblem('gulls', 0, 'big');
   const dee = sim.staff[1];
@@ -230,7 +230,7 @@ test('hesitation: state is run at once, and the staffer starts moving once it co
 });
 
 test('game counters reset on start(); distance accumulates while moving', () => {
-  const sim = new Sim(1);
+  const sim = new Sim(1, { pressure: 0 });
   sim.staff[0].game.distance = 99;
   sim.staff[0].game.halfFixes = 5;
   sim.staff[0].game.closeQ4Posted = 3;
@@ -244,7 +244,7 @@ test('game counters reset on start(); distance accumulates while moving', () => 
 });
 
 test('closeQ4Posted grows only for staff posted at a stand during a close Q4', () => {
-  const sim = new Sim(1);
+  const sim = new Sim(1, { pressure: 0 });
   sim.start();
   advanceTo(sim, 'q4');
   assert.equal(sim.staff[0].game.closeQ4Posted, 0);
@@ -255,12 +255,13 @@ test('closeQ4Posted grows only for staff posted at a stand during a close Q4', (
 });
 
 test('three halftime fixes earn Halftime Hero when the half ends', () => {
-  const sim = new Sim(1);
+  const sim = new Sim(1, { pressure: 0 });
   sim.start();
   advanceTo(sim, 'half');
   const sal = sim.staff[0];
   for (let n = 0; n < 3; n++) {
-    const p = sim.debugAddProblem('geyser', 3, 'small');
+    const bath = sim.facilities.find(f => f.def.type === 'bath' && f.problemId == null)!; // a quiet stand: a line may hold #3
+    const p = sim.debugAddProblem('geyser', bath.def.id, 'small');
     assert.equal(sim.assign(0, p.id), true);
     const ev: SimEvent[] = [];
     tickUntil(sim, () => { sim.mood = 60; return fixedOf(ev, p.id); }, 20, ev);
@@ -274,7 +275,7 @@ test('three halftime fixes earn Halftime Hero when the half ends', () => {
 });
 
 test('a fix within 4 s of a home touchdown earns Fan Favorite', () => {
-  const sim = new Sim(1);
+  const sim = new Sim(1, { pressure: 0 });
   sim.start();
   const homeTD = (e: SimEvent) => e.type === 'score' && e.team === 'home' && e.kind === 'TD';
   const ev: SimEvent[] = [];
@@ -288,7 +289,7 @@ test('a fix within 4 s of a home touchdown earns Fan Favorite', () => {
 
 test('Fan Favorite lifts mood on each fix', () => {
   const run = (fan: boolean) => {
-    const sim = new Sim(1);
+    const sim = new Sim(1, { pressure: 0 });
     if (fan) sim.staff[0].quirks.push('fanFavorite');
     sim.start();
     const p = sim.debugAddProblem('geyser', 3, 'small');
@@ -301,7 +302,7 @@ test('Fan Favorite lifts mood on each fix', () => {
 });
 
 test('the farthest runner earns Marathoner at the final whistle', () => {
-  const sim = new Sim(1);
+  const sim = new Sim(1, { pressure: 0 });
   sim.start();
   const dee = sim.staff[1];
   const ev = advanceTo(sim, 'final', [], () => {
@@ -313,7 +314,7 @@ test('the farthest runner earns Marathoner at the final whistle', () => {
 });
 
 test('debugResolve removes trouble with no xp; the runner reposts at the nearest post', () => {
-  const sim = new Sim(1);
+  const sim = new Sim(1, { pressure: 0 });
   sim.start();
   const p = sim.debugAddProblem('geyser', 3, 'big');
   const dee = sim.staff[1];
@@ -324,16 +325,8 @@ test('debugResolve removes trouble with no xp; the runner reposts at the nearest
   sim.tick(TICK);
   assert.equal(dee.state, 'move');
   assert.equal(dee.problemId, null);
-  assert.equal(dee.postId, nearestPost(dee.x, dee.z).id);
+  assert.equal(dee.postId, nearestPost(dee.x, dee.z, true).id);
   assert.equal(dee.xp.plumbing, 0);
-});
-
-test('every spawned problem is big for now', () => {
-  const sim = new Sim(4);
-  sim.start();
-  advanceTo(sim, 'half');
-  assert.ok(sim.problems.length > 0);
-  for (const p of sim.problems) assert.equal(p.size, 'big');
 });
 
 test('botAct still plays a whole game', () => {
@@ -346,4 +339,140 @@ test('botAct still plays a whole game', () => {
   }
   assert.ok(sim.phase === 'final' || sim.phase === 'relocated');
   assert.ok(sim.fixedCount > 0);
+});
+
+// ---- Task 7: per-stand trouble, two sizes, escalation ----
+const stands = (sim: Sim) => sim.problems.filter(p => p.kind !== 'line' && p.kind !== 'cannon');
+
+test('debugAddProblem throws when the facility already has trouble', () => {
+  const sim = new Sim(1, { pressure: 0 });
+  sim.debugAddProblem('geyser', 3, 'small');
+  assert.throws(() => sim.debugAddProblem('geyser', 3, 'big'));
+  assert.equal(sim.problems.length, 1);
+});
+
+test('a runner whose trouble vanishes beside the staff room never reposts at STAFF', () => {
+  const sim = new Sim(1, { pressure: 0 });
+  sim.start();
+  const p = sim.debugAddProblem('geyser', 3, 'big');
+  const dee = sim.staff[1];
+  assert.equal(dee.postId, 'STAFF');
+  sim.assign(1, p.id);
+  sim.debugResolve(p.id); // Dee is still standing in the staff room
+  sim.tick(TICK);
+  assert.equal(dee.state, 'move');
+  assert.notEqual(dee.postId, 'STAFF');
+  assert.equal(postById(dee.postId).kind === 'room', false);
+});
+
+test('small trouble left alone turns big after ESCALATE_S and emits escalated once', () => {
+  assert.equal(ESCALATE_S, 12);
+  const sim = new Sim(1, { pressure: 0 });
+  sim.start();
+  const p = sim.debugAddProblem('geyser', 3, 'small');
+  assert.equal(p.escalateIn, ESCALATE_S);
+  const ev: SimEvent[] = [];
+  tickUntil(sim, () => p.age > 11.5, 20, ev);
+  assert.equal(p.size, 'small');
+  tickUntil(sim, () => p.age > 14, 20, ev);
+  assert.equal(p.size, 'big');
+  assert.deepEqual(ev.filter(e => e.type === 'escalated'), [{ type: 'escalated', id: p.id }]);
+});
+
+test('small trouble assigned at age 1 s never escalates, even when the run takes 20 s', () => {
+  const sim = new Sim(1, { pressure: 0 });
+  sim.start();
+  const p = sim.debugAddProblem('geyser', 3, 'small');
+  const ev: SimEvent[] = [];
+  tickUntil(sim, () => p.age >= 1, 5, ev);
+  assert.equal(sim.assign(1, p.id), true);
+  sim.staff[1].hesitate = 25; // a very slow run
+  tickUntil(sim, () => p.age >= 22, 30, ev);
+  assert.equal(p.size, 'small');
+  assert.equal(ev.filter(e => e.type === 'escalated').length, 0);
+});
+
+test('small trouble drains 0.08 mood/s; big trouble drains faster', () => {
+  const drain = (size: 'small' | 'big') => {
+    const sim = new Sim(1, { pressure: 0 });
+    sim.start();
+    sim.debugAddProblem('geyser', 3, size);
+    const m0 = sim.mood;
+    sim.tick(1);
+    return m0 - sim.mood;
+  };
+  assert.ok(Math.abs(drain('small') - 0.08) < 1e-9);
+  assert.ok(Math.abs(drain('big') - 0.24 * (1 + 1 / 25)) < 1e-9);
+});
+
+test('a facility never holds two problems, even when a Speed Demon refixes under heavy pressure', () => {
+  const sim = new Sim(1, { pressure: 1e6 });
+  sim.start();
+  sim.debugRefixChance = 1;
+  sim.staff[0].quirks.push('speedDemon');
+  sim.tick(TICK); // every stand rolls trouble at once; clear stand 3 for the hand-placed job
+  const f = sim.facilities[3];
+  if (f.problemId != null) sim.debugResolve(f.problemId);
+  const big = sim.debugAddProblem('geyser', 3, 'big');
+  assert.equal(sim.assign(0, big.id), true);
+  const ev: SimEvent[] = [];
+  tickUntil(sim, () => fixedOf(ev, big.id), 60, ev);
+  assert.equal(sim.problems.filter(p => p.facilityId === 3).length, 1);
+  assert.equal(sim.problems.find(p => p.facilityId === 3)!.size, 'small');
+  sim.tick(TICK);
+  assert.equal(sim.problems.filter(p => p.facilityId === 3).length, 1);
+  for (const q of sim.facilities) assert.ok(sim.problems.filter(p => p.facilityId === q.def.id).length <= 1);
+});
+
+test('on a failing stand about 60% of trouble comes big', () => {
+  const sim = new Sim(3, { pressure: 1e6 });
+  sim.infra.wear.fill('failing');
+  sim.start();
+  let big = 0, n = 0;
+  for (let i = 0; n < 2000; i++) {
+    if (i > 5000) throw new Error('too slow');
+    sim.mood = 60;
+    sim.tick(TICK);
+    sim.drainEvents();
+    for (const p of [...sim.problems]) {
+      if (p.kind !== 'cannon' && p.kind !== 'line') { n++; if (p.size === 'big') big++; }
+      sim.debugResolve(p.id);
+    }
+  }
+  const share = big / n;
+  assert.ok(share > 0.55 && share < 0.65, `big share ${share}`);
+});
+
+test('over a hands-off game (seed 3), Lv3 systems produce fewer stand problems than Lv1', () => {
+  const count = (level: 1 | 3) => {
+    const sim = new Sim(3);
+    for (const k of Object.keys(sim.infra.systems) as (keyof typeof sim.infra.systems)[]) sim.infra.systems[k] = level;
+    sim.start();
+    let n = 0;
+    for (let i = 0; i < 30 * 400 && sim.phase !== 'final' && sim.phase !== 'relocated'; i++) {
+      sim.mood = 60;
+      sim.tick(TICK);
+      sim.drainEvents();
+      for (const p of stands(sim)) { n++; sim.debugResolve(p.id); }
+    }
+    return n;
+  };
+  const lv1 = count(1), lv3 = count(3);
+  assert.ok(lv3 < lv1, `Lv3 ${lv3} vs Lv1 ${lv1}`);
+});
+
+test('the cannon is a wildcard that starts small, ignores infra, and never exceeds the spectacle cap', () => {
+  const sim = new Sim(5);
+  sim.start();
+  let seen = false;
+  for (let i = 0; i < 30 * 70 && !seen; i++) {
+    sim.mood = 60;
+    sim.tick(TICK);
+    sim.drainEvents();
+    assert.ok(sim.problems.filter(p => p.kind !== 'line').length <= 3);
+    for (const p of stands(sim)) sim.debugResolve(p.id);
+    const c = sim.problems.find(p => p.kind === 'cannon');
+    if (c) { assert.equal(c.size, 'small'); seen = true; }
+  }
+  assert.ok(seen, 'no cannon within 70 s');
 });
