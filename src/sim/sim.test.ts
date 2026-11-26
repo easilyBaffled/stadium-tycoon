@@ -1,9 +1,11 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { Sim, botAct, TICK, ESCALATE_S, type SimEvent, type Phase } from './sim.ts';
+import { botAct } from './bots.ts';
+import { Sim, TICK, ESCALATE_S, type SimEvent, type Phase } from './sim.ts';
 import { postById, nearestPost, standingSpot } from './posts.ts';
 import { presetById, type Preset } from './presets.ts';
 import { dist } from './layout.ts';
+import { FACILITY_KINDS } from './kinds.ts';
 
 // Ticks until pred() holds, collecting every event on the way. Throws after maxS sim seconds.
 function tickUntil(sim: Sim, pred: () => boolean, maxS = 60, out: SimEvent[] = []): SimEvent[] {
@@ -333,7 +335,7 @@ test('botAct still plays a whole game', () => {
   const sim = new Sim(2);
   sim.start();
   for (let i = 0; i < 30 * 400 && sim.phase !== 'final' && sim.phase !== 'relocated'; i++) {
-    botAct(sim);
+    botAct(sim, 'nearest');
     sim.tick(TICK);
     sim.drainEvents();
   }
@@ -475,4 +477,19 @@ test('the cannon is a wildcard that starts small, ignores infra, and never excee
     if (c) { assert.equal(c.size, 'small'); seen = true; }
   }
   assert.ok(seen, 'no cannon within 70 s');
+});
+
+test('with the spectacle cap binding, every stand still gets trouble', () => {
+  const sim = new Sim(7, { pressure: 5000 });
+  sim.start();
+  const hit = new Set<number>();
+  for (let i = 0; i < 30 * 170 && sim.phase !== 'final'; i++) {
+    sim.tick(TICK);
+    sim.drainEvents();
+    for (const p of sim.problems) if (p.facilityId != null && p.kind !== 'line') hit.add(p.facilityId);
+    // clear trouble so the cap keeps binding and re-binding across the whole game
+    if (i % 30 === 29) for (const p of [...sim.problems]) if (p.kind !== 'line') sim.debugResolve(p.id);
+  }
+  const hosts = sim.facilities.filter(f => FACILITY_KINDS[f.def.type].length > 0).map(f => f.def.id);
+  for (const id of hosts) assert.ok(hit.has(id), `stand ${id} never got trouble`);
 });

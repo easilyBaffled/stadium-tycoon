@@ -2,7 +2,8 @@ import '@fontsource/lilita-one/latin-400.css';
 import * as THREE from 'three';
 import { GLTFLoader } from 'three/examples/jsm/loaders/GLTFLoader.js';
 import { C, hex, TEAM, RELOCATION_CITIES } from './config.ts';
-import { Sim, botAct, TICK, PROBLEM_TITLE, type SimEvent } from './sim/sim.ts';
+import { botAct, type Strategy } from './sim/bots.ts';
+import { Sim, TICK, PROBLEM_TITLE, type SimEvent } from './sim/sim.ts';
 import { SECTIONS, FACILITIES, STAFF_ROOM } from './sim/layout.ts';
 import { buildStadium, groundMat } from './render/stadium.ts';
 import { Crowd } from './render/crowd.ts';
@@ -16,7 +17,8 @@ import { GameAudio } from './audio/audio.ts';
 // ---- debug / verification params ----
 const params = new URLSearchParams(location.search);
 const SPEED = Math.max(0.1, Number(params.get('speed') || 1));
-const BOT = params.get('bot'); // "1" plays like a decent human, "lazy" never acts
+const botParam = params.get('bot'); // 1|nearest, specialist, lazy
+const BOT: Strategy | null = botParam === '1' || botParam === 'nearest' ? 'nearest' : botParam === 'specialist' || botParam === 'lazy' ? botParam : null;
 const AUTOSTART = params.has('autostart');
 const FORCE_CUT = params.get('shot') === 'drag';
 const SKIP = Number(params.get('skip') || 0); // verification: fast-forward N sim seconds at start
@@ -210,7 +212,7 @@ function startGame() {
   audio.unlock();
   sim.start();
   for (let i = 0; i < SKIP / TICK && sim.phase !== 'final' && sim.phase !== 'relocated'; i++) {
-    if (BOT) botAct(sim, BOT === 'lazy');
+    if (BOT) botAct(sim, BOT);
     sim.tick(TICK);
     for (const e of sim.drainEvents()) handle(e);
   }
@@ -419,7 +421,7 @@ function frame(now: number) {
     acc += dt * SPEED;
     let guard = 0;
     while (acc >= TICK && guard++ < 400) {
-      if (BOT) botAct(sim, BOT === 'lazy');
+      if (BOT) botAct(sim, BOT);
       sim.tick(TICK);
       acc -= TICK;
       for (const e of sim.drainEvents()) handle(e);

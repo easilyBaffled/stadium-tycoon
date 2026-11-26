@@ -1,14 +1,44 @@
-import { Sim, botAct, TICK } from '../src/sim/sim.ts';
-function run(seed: number, mode: 'bot'|'lazy'|'slow') {
-  const sim = new Sim(seed); sim.start();
-  let i = 0; let minMood = 100; let maxQ = 0; let probs = 0;
-  while (sim.phase !== 'final' && sim.phase !== 'relocated' && i < 30*400) {
-    if (mode === 'bot' || (mode === 'slow' && i % 90 === 0)) botAct(sim);
-    sim.tick(TICK); i++;
-    for (const e of sim.drainEvents()) if (e.type === 'problem') probs++;
-    minMood = Math.min(minMood, sim.mood);
-    for (let f = 0; f < 12; f++) maxQ = Math.max(maxQ, sim.queueLen(f));
+import { Sim, TICK } from '../src/sim/sim.ts';
+import { botAct, type Strategy } from '../src/sim/bots.ts';
+import { PRESETS } from '../src/sim/presets.ts';
+
+const STRATS: Strategy[] = ['nearest', 'specialist', 'lazy'];
+const SEEDS = [1, 2, 3, 4, 5, 6, 7, 8];
+const Q4_START = 134;
+
+interface R { relocated: boolean; relocTime: number; mood: number; probs: number; specialty: boolean }
+function run(presetId: string, strat: Strategy, seed: number): R {
+  const preset = PRESETS.find((p) => p.id === presetId)!;
+  const sim = new Sim(seed, { preset });
+  sim.start();
+  const generalists = new Set(sim.staff.filter((m) => m.specialties.length === 0).map((m) => m.id));
+  let probs = 0, specialty = false, relocated = false, relocTime = Infinity;
+  for (let i = 0; i < 30 * 400 && sim.phase !== 'final' && sim.phase !== 'relocated'; i++) {
+    botAct(sim, strat);
+    sim.tick(TICK);
+    for (const e of sim.drainEvents()) {
+      if (e.type === 'problem') probs++;
+      if (e.type === 'specialty' && generalists.has(e.staffId)) specialty = true; // a generalist earned one
+      if (e.type === 'relocated') { relocated = true; relocTime = sim.time; }
+    }
   }
-  return { seed, mode, arch: sim.script.archetype, phase: sim.phase, t: sim.time.toFixed(0), score: `${sim.score.home}-${sim.score.away}`, mood: sim.mood.toFixed(0), minMood: minMood.toFixed(0), rev: sim.revenue, served: sim.served, gaveUp: sim.gaveUp, fixed: sim.fixedCount, probs, maxQ, stars: sim.stars };
+  return { relocated, relocTime, mood: sim.mood, probs, specialty };
 }
-for (const mode of ['bot','slow','lazy'] as const) for (let s = 1; s <= 6; s++) console.log(JSON.stringify(run(s, mode)));
+
+const mean = (a: number[]) => a.reduce((x, y) => x + y, 0) / a.length;
+const res: Record<string, R[]> = {};
+console.log('preset      strategy    reloc/8  meanMood  meanProbs  specialty/8');
+for (const p of PRESETS) for (const s of STRATS) {
+  const rs = SEEDS.map((seed) => run(p.id, s, seed));
+  res[`${p.id}/${s}`] = rs;
+  console.log(`${p.id.padEnd(11)} ${s.padEnd(11)} ${String(rs.filter((r) => r.relocated).length).padStart(7)}  ${mean(rs.map((r) => r.mood)).toFixed(1).padStart(8)}  ${mean(rs.map((r) => r.probs)).toFixed(1).padStart(9)}  ${String(rs.filter((r) => r.specialty).length).padStart(11)}`);
+}
+
+const checks: [string, boolean][] = [
+  ['1 lazy relocates on every preset and seed before Q4', PRESETS.every((p) => res[`${p.id}/lazy`].every((r) => r.relocated && r.relocTime < Q4_START))],
+  ['2 rookies: nearest and specialist each finish without relocating on >=6/8', (['nearest', 'specialist'] as const).every((s) => res[`rookies/${s}`].filter((r) => !r.relocated).length >= 6)],
+  ['3 some preset: strategies differ in mean mood by >=8', PRESETS.some((p) => Math.abs(mean(res[`${p.id}/nearest`].map((r) => r.mood)) - mean(res[`${p.id}/specialist`].map((r) => r.mood))) >= 8)],
+  ['4 shinyPipes/nearest averages >=6 problems per game', mean(res['shinyPipes/nearest'].map((r) => r.probs)) >= 6],
+  ['5 rookies/nearest: specialty forms on >=3/8 seeds', res['rookies/nearest'].filter((r) => r.specialty).length >= 3],
+];
+for (const [name, ok] of checks) console.log(`${ok ? 'PASS' : 'FAIL'} ${name}`);

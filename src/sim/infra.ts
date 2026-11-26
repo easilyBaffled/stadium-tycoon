@@ -12,8 +12,8 @@ export const BIG_CHANCE: Record<Wear, number> = { good: 0.15, worn: 0.3, failing
 export const PHASE_TROUBLE: Record<Phase, number> = {
   title: 0, pregame: 0.6, q1: 0.9, q2: 1.0, half: 2.2, q3: 1.0, q4: 1.1, final: 0, relocated: 0,
 };
-// Per stand, per kind, per second. Tuned in Task 8.
-export const BASE_RATE = 0.006;
+// Per stand, per kind, per second. Tuned in Task 8 (was 0.006).
+export const BASE_RATE = 0.024;
 
 const SYSTEM_OF: Record<ProblemKind, System | null> = {
   geyser: 'plumbing', fire: 'grills', foam: 'taps', gulls: 'netting', cannon: null, line: null,

@@ -500,7 +500,11 @@ export class Sim {
 
   // Each stand without trouble rolls each of its kinds; level, wear and phase set the odds.
   private spawnStandTrouble(dt: number) {
-    for (const f of this.facilities) {
+    // Start the scan at a random stand so the spectacle cap doesn't always favor the early ones.
+    const n = this.facilities.length;
+    const start = Math.floor(this.r() * n);
+    for (let k = 0; k < n; k++) {
+      const f = this.facilities[(start + k) % n];
       for (const kind of FACILITY_KINDS[f.def.type]) {
         if (f.problemId != null) break;
         if (this.spectacleCount() >= this.spectacleCap()) return;
@@ -691,18 +695,5 @@ export class Sim {
   queueLen(fid: number) {
     const f = this.facilities[fid];
     return f.queue.length + (f.serving ? 1 : 0);
-  }
-}
-
-// A decent player, for headless balancing and the ?bot=1 verification run. (Task 8 moves and rewrites this.)
-export function botAct(sim: Sim, lazy = false) {
-  if (lazy) return;
-  const open = sim.problems.filter((p) => p.staffId == null).sort((a, b) => b.age - a.age);
-  for (const p of open) {
-    const avail = sim.staff.filter((s) => sim.canAssign(s.id));
-    if (!avail.length) return;
-    if (p.age < 1.2) continue; // human reaction time
-    const pick2 = avail.find((s) => s.specialties.includes(KIND_OF[p.kind])) ?? avail[0];
-    sim.assign(pick2.id, p.id);
   }
 }
