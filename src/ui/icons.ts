@@ -6,6 +6,7 @@ export const ICON_NAMES = [
   'monkey-wrench', 'chef-toque', 'whistle', 'running-shoe',
   'water-splash', 'flame', 'seagull', 'beer-stein', 'cannon', 'hot-dog', 'plunger', 't-shirt',
   'round-star', 'american-football-ball', 'sound-on', 'stopwatch', 'two-coins', 'water-drop', 'trophy',
+  'toolbox', 'tap', 'fishing-net', 'musical-notes', 'position-marker',
 ] as const;
 export type IconName = (typeof ICON_NAMES)[number];
 

@@ -7,6 +7,7 @@ import {
 } from '../sim/layout.ts';
 import { toon, addOutline, box, shape } from './toon.ts';
 import { drawIcon, type IconName } from '../ui/icons.ts';
+import type { Wear } from '../sim/infra.ts';
 
 export interface Seat {
   sectionId: number;
@@ -22,6 +23,7 @@ export interface Kiosk {
   front: THREE.Vector3; // walkway point in front of the counter
   uDir: THREE.Vector3; // queue direction
   vDir: THREE.Vector3; // outward from the field
+  wear: Wear;
 }
 
 export interface StadiumBuild {
@@ -36,6 +38,8 @@ export interface StadiumBuild {
   cannonMuzzle: THREE.Vector3;
   cannonGroup: THREE.Group;
   sectionTop: (id: number) => THREE.Vector3;
+  /** worn: a cream duct-tape X on the counter. failing: the counter darkened 35% (Fx adds drips and sparks). */
+  setWear: (facilityId: number, wear: Wear) => void;
 }
 
 const standInfo = (side: Side) => (side === 'west' || side === 'east' ? SIDE_STAND : END_STAND);
@@ -111,7 +115,49 @@ function iconTexture(icon: IconName, bg: number, fg: number) {
   return t;
 }
 
-const KIOSK_SCALE = 1.4;
+export const KIOSK_SCALE = 1.4;
+const COUNTER = { w: 5.6, h: 2.3, d: 2.8 };
+const COUNTER_VERTS = 36; // the counter is the first box in the merged kiosk mesh (non-indexed: 6 faces x 6)
+const FAILING_DARKEN = 0.65;
+
+// Per-kiosk handles for wear: the counter's vertex colors (good and failing) and the tape X.
+interface KioskWearViz {
+  colors: THREE.BufferAttribute;
+  good: Float32Array;
+  failing: Float32Array;
+  tape: THREE.Mesh;
+}
+
+// Duct-tape X on whichever counter face looks toward the camera (+Z world), in the kiosk's local frame.
+function tapeX(g: THREE.Group) {
+  const toCam = new THREE.Vector3(0, 0, 1).applyQuaternion(g.quaternion.clone().invert());
+  const endFace = Math.abs(toCam.x) > Math.abs(toCam.z);
+  const n = endFace ? new THREE.Vector3(Math.sign(toCam.x), 0, 0) : new THREE.Vector3(0, 0, Math.sign(toCam.z));
+  const half = endFace ? COUNTER.w / 2 : COUNTER.d / 2;
+  const len = Math.hypot(COUNTER.h, COUNTER.h) * 0.85;
+  const a = box(len, 0.5, 0.1, 0, 0, 0, C.cream).rotateZ(Math.PI / 4);
+  const b = box(len, 0.5, 0.1, 0, 0, 0, C.cream).rotateZ(-Math.PI / 4);
+  const geo = mergeGeometries([a, b]);
+  geo.rotateY(Math.atan2(n.x, n.z));
+  geo.translate(n.x * (half + 0.06), COUNTER.h / 2, n.z * (half + 0.06));
+  const m = new THREE.Mesh(geo, toon(0xffffff, { vertexColors: true }));
+  addOutline(m, 1.5);
+  m.visible = false;
+  return m;
+}
+
+// Darken a run of linear vertex colors by `k` in sRGB, the way the eye reads it.
+function darkened(src: Float32Array, k: number) {
+  const out = new Float32Array(src.length);
+  const c = new THREE.Color();
+  for (let i = 0; i < src.length; i += 3) {
+    c.setRGB(src[i], src[i + 1], src[i + 2]).convertLinearToSRGB().multiplyScalar(k).convertSRGBToLinear();
+    out[i] = c.r;
+    out[i + 1] = c.g;
+    out[i + 2] = c.b;
+  }
+  return out;
+}
 
 const KIOSK_STYLE: Record<FacilityType, { a: number; b: number; counter: number; icon: IconName }> = {
   dogs: { a: C.gold, b: C.cream, counter: C.bad, icon: 'hot-dog' },
@@ -120,7 +166,7 @@ const KIOSK_STYLE: Record<FacilityType, { a: number; b: number; counter: number;
   merch: { a: C.home, b: C.cream, counter: C.home, icon: 't-shirt' },
 };
 
-function buildKiosk(id: number, type: FacilityType, side: Side, x: number, z: number, root: THREE.Group, kiosks: Kiosk[]) {
+function buildKiosk(id: number, type: FacilityType, side: Side, x: number, z: number, root: THREE.Group, kiosks: Kiosk[], wearViz: KioskWearViz[]) {
   const g = new THREE.Group();
   g.position.set(x, 0, z);
   g.scale.setScalar(KIOSK_SCALE);
@@ -129,7 +175,7 @@ function buildKiosk(id: number, type: FacilityType, side: Side, x: number, z: nu
   g.rotation.y = rot;
   const st = KIOSK_STYLE[type];
   const parts: THREE.BufferGeometry[] = [];
-  parts.push(box(5.6, 2.3, 2.8, 0, 1.15, 0, st.counter, C.cream));
+  parts.push(box(COUNTER.w, COUNTER.h, COUNTER.d, 0, COUNTER.h / 2, 0, st.counter, C.cream));
   parts.push(box(5.8, 0.25, 0.5, 0, 2.3, 1.2, C.cream));
   for (let i = 0; i < 4; i++) parts.push(box(1.55, 0.45, 1.8, -2.32 + i * 1.55, 3.0, 1.0, i % 2 ? st.b : st.a));
   parts.push(box(0.35, 2.8, 0.35, -2.6, 1.4, 1.7, C.cream));
@@ -150,7 +196,12 @@ function buildKiosk(id: number, type: FacilityType, side: Side, x: number, z: nu
   const uDir = new THREE.Vector3(1, 0, 0).applyQuaternion(g.quaternion);
   const pos = new THREE.Vector3(x, 0, z);
   const front = pos.clone().addScaledVector(vDir, -2.8 * KIOSK_SCALE);
-  kiosks.push({ id, type, pos, front, uDir, vDir });
+  kiosks.push({ id, type, pos, front, uDir, vDir, wear: 'good' });
+  const colors = m.geometry.getAttribute('color') as THREE.BufferAttribute;
+  const good = (colors.array as Float32Array).slice(0, COUNTER_VERTS * 3);
+  const tape = tapeX(g);
+  g.add(tape);
+  wearViz[id] = { colors, good, failing: darkened(good, FAILING_DARKEN), tape };
 }
 
 function buildField(root: THREE.Group) {
@@ -320,7 +371,17 @@ export function buildStadium(): StadiumBuild {
   root.add(bowl);
 
   const kiosks: Kiosk[] = [];
-  for (const f of FACILITIES) buildKiosk(f.id, f.type, f.side, f.x, f.z, root, kiosks);
+  const wearViz: KioskWearViz[] = [];
+  for (const f of FACILITIES) buildKiosk(f.id, f.type, f.side, f.x, f.z, root, kiosks, wearViz);
+  const setWear = (facilityId: number, wear: Wear) => {
+    const k = kiosks.find((q) => q.id === facilityId);
+    const v = wearViz[facilityId];
+    if (!k || !v) return;
+    k.wear = wear;
+    v.tape.visible = wear === 'worn';
+    (v.colors.array as Float32Array).set(wear === 'failing' ? v.failing : v.good, 0);
+    v.colors.needsUpdate = true;
+  };
 
   const lampMat = new THREE.MeshBasicMaterial({ color: C.concrete });
   buildTowers(root, lampMat);
@@ -338,5 +399,6 @@ export function buildStadium(): StadiumBuild {
     root, bowl, bowlMat, bowlOutline, seats, kiosks, scoreboard, lampMat,
     cannonMuzzle: cannon.muzzle, cannonGroup: cannon.grp,
     sectionTop: (id) => tops[id],
+    setWear,
   };
 }

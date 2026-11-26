@@ -5,7 +5,7 @@ import { drawIcon, type IconName } from './icons.ts';
 import { LINE_WORK_S, type Sim, type ProblemKind, REVENUE_TARGET } from '../sim/sim.ts';
 import { KIND_OF } from '../sim/kinds.ts';
 import { primarySpecialty } from '../sim/staff.ts';
-import { SPEC_COLOR, type Spec } from '../render/staffViz.ts';
+import { LOOK, type Spec } from '../render/staffViz.ts';
 
 const FONT = '"Lilita One", system-ui, sans-serif';
 const INK = hex(C.ink);
@@ -399,7 +399,7 @@ export class Hud {
       const rx = x + w - h / 2 - 2;
       c.beginPath();
       c.arc(rx, y + h / 2, h * 0.36, 0, Math.PI * 2);
-      c.fillStyle = hex(SPEC_COLOR[need]);
+      c.fillStyle = hex(LOOK[need].color);
       c.fill();
       c.lineWidth = 2.5;
       c.strokeStyle = INK;
@@ -448,7 +448,7 @@ export class Hud {
         const p = 0.5 + 0.5 * Math.sin(t * 8);
         this.panel(x - 5 - p * 2, y - 5 - p * 2, w + 10 + p * 4, h + 10 + p * 4, C.gold, 12, 0, 3);
       }
-      this.panel(x, y, w, h, dragging ? C.concrete : SPEC_COLOR[spec], 10, 4, 3);
+      this.panel(x, y, w, h, dragging ? C.concrete : LOOK[spec].color, 10, 4, 3);
       if (!dragging) drawIcon(c, SPEC_ICON[spec], x + w / 2, y + h / 2, h * 0.66, INK_ICON.has(spec) ? INK : hex(C.cream), INK_ICON.has(spec) ? undefined : INK, 2);
       let label = s.name;
       let lc: number = C.ink;
@@ -475,7 +475,7 @@ export class Hud {
     const x = d.x - size / 2, y = d.y - 70 - size / 2;
     // go see-through over a target so the trouble tag stays readable
     this.ctx.globalAlpha = d.target != null ? 0.55 : 1;
-    this.panel(x, y, size, size - 6, SPEC_COLOR[spec], 10, 6, 3);
+    this.panel(x, y, size, size - 6, LOOK[spec].color, 10, 6, 3);
     drawIcon(this.ctx, SPEC_ICON[spec], d.x, y + (size - 6) / 2, 42, INK_ICON.has(spec) ? INK : hex(C.cream));
     this.ctx.globalAlpha = 1;
     if (d.target == null) this.text('DRAG ONTO TROUBLE', this.w / 2, this.benchTop - 26, 18, C.cream);

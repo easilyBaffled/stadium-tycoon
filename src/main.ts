@@ -5,11 +5,13 @@ import { C, hex, TEAM, RELOCATION_CITIES } from './config.ts';
 import { botAct, type Strategy } from './sim/bots.ts';
 import { Sim, TICK, PROBLEM_TITLE, type SimEvent } from './sim/sim.ts';
 import { SECTIONS, FACILITIES, STAFF_ROOM } from './sim/layout.ts';
+import { PRESETS, type Preset } from './sim/presets.ts';
 import { buildStadium, groundMat } from './render/stadium.ts';
 import { Crowd } from './render/crowd.ts';
 import { FieldViz } from './render/field.ts';
-import { StaffViz } from './render/staffViz.ts';
+import { StaffViz, LOOK } from './render/staffViz.ts';
 import { Fx } from './render/fx.ts';
+import { PostMarkers } from './render/posts.ts';
 import { toon, addOutline, outlineUniforms, rimUniform } from './render/toon.ts';
 import { Hud, type Screen, type Tag, type DragState } from './ui/hud.ts';
 import { GameAudio } from './audio/audio.ts';
@@ -22,6 +24,8 @@ const BOT: Strategy | null = botParam === '1' || botParam === 'nearest' ? 'neare
 const AUTOSTART = params.has('autostart');
 const FORCE_CUT = params.get('shot') === 'drag';
 const SKIP = Number(params.get('skip') || 0); // verification: fast-forward N sim seconds at start
+// ?preset=rookies|deepBench|shinyPipes picks the crew and stadium state (default rookies)
+const PRESET: Preset = PRESETS.find((p) => p.id === params.get('preset')) ?? PRESETS[0];
 let seed = Number(params.get('seed') || Math.floor(Math.random() * 1e6));
 
 // ---- renderer ----
@@ -59,9 +63,14 @@ scene.add(stadium.root);
 const crowd = new Crowd(stadium.seats, stadium.kiosks, scene);
 const field = new FieldViz(scene);
 const fx = new Fx(scene, stadium);
+const postMarkers = new PostMarkers(scene);
+const vizDeps = { fx, crowd, kiosks: stadium.kiosks };
 
-let sim = new Sim(seed);
-let staffViz = new StaffViz(sim, scene);
+let sim = new Sim(seed, { preset: PRESET });
+let staffViz = new StaffViz(sim, scene, vizDeps);
+// Wear is fixed for a game in this phase: paint it whenever a new Sim is made.
+const applyWear = () => sim.infra.wear.forEach((w, fid) => stadium.setWear(fid, w));
+applyWear();
 const hud = new Hud(hudCanvas);
 const audio = new GameAudio();
 
@@ -221,9 +230,10 @@ function startGame() {
 
 function resetGame() {
   seed = (seed * 31 + 7) % 1000003;
-  sim = new Sim(seed);
-  for (const f of staffViz.figs) scene.remove(f);
-  staffViz = new StaffViz(sim, scene);
+  sim = new Sim(seed, { preset: PRESET });
+  staffViz.dispose();
+  staffViz = new StaffViz(sim, scene, vizDeps);
+  applyWear();
   night = 0;
   lightsStep = -1;
   applyLight(0);
@@ -292,8 +302,23 @@ function handle(e: SimEvent) {
       audio.alarm();
       break;
     }
+    case 'escalated': {
+      const p = sim.problems.find((q) => q.id === e.id);
+      if (p) fx.escalated(p);
+      break;
+    }
+    case 'specialty': {
+      staffViz.rebuild(e.staffId);
+      const s = sim.staff[e.staffId];
+      fx.burst(s.x, 5, s.z, [LOOK[e.kind].color, C.gold, C.cream], 18, 18);
+      break;
+    }
+    case 'levelup':
+      staffViz.rebuild(e.staffId);
+      break;
     case 'fixed': {
-      fx.fixed(e.kind, e.x, e.z);
+      fx.fixed(e.kind, e.x, e.z, e.size);
+      staffViz.fixed(e);
       audio.fixed();
       const s = worldToScreen(e.x, 12, e.z);
       hud.pop(e.kind === 'line' ? '+2 MOOD' : '+3 MOOD', s.x, s.y, C.good);
@@ -463,6 +488,7 @@ function frame(now: number) {
   stadium.bowlMat.opacity = op;
   stadium.bowlOutline.visible = cut < 0.05;
   crowd.setOpacity(1 - 0.85 * cut);
+  postMarkers.setVisible(cut > 0.5);
 
   crowd.update(sim, animT, dt);
   field.update(sim, animT, dt);
@@ -512,6 +538,7 @@ requestAnimationFrame(frame);
   get frames() { return frames; },
   get props() { return trucks.filter(Boolean).length; },
   get info() { return { calls: renderer.info.render.calls, tris: renderer.info.render.triangles }; },
+  postScreens: () => postMarkers.screenPositions(camera, hud.w, hud.h),
   hud,
   STAFF_ROOM,
 };

@@ -4,6 +4,12 @@ import { C } from '../config.ts';
 import { toon, box, shape, facet, addOutline } from './toon.ts';
 import type { Sim, Problem } from '../sim/sim.ts';
 import type { StadiumBuild } from './stadium.ts';
+import { KIOSK_SCALE } from './stadium.ts';
+
+// Small trouble draws its spectacle smaller: these are the small-size multipliers (big = 1).
+const SMALL = { column: 0.4, rate: 0.35, gulls: 2, flames: 0.5, beacon: 0.7 } as const;
+const BIG_GULLS = 5;
+const lerp = (a: number, b: number, k: number) => a + (b - a) * k;
 
 class Pool {
   mesh: THREE.InstancedMesh;
@@ -49,8 +55,13 @@ class Pool {
   spawn(x: number, y: number, z: number, vx: number, vy: number, vz: number, life: number, color: number, size = 1) {
     const i = this.next;
     this.next = (this.next + 1) % this.n;
-    this.p.set([x, y, z], i * 3);
-    this.v.set([vx, vy, vz], i * 3);
+    const j = i * 3;
+    this.p[j] = x;
+    this.p[j + 1] = y;
+    this.p[j + 2] = z;
+    this.v[j] = vx;
+    this.v[j + 1] = vy;
+    this.v[j + 2] = vz;
     this.life[i] = life;
     this.max[i] = life;
     this.size[i] = size;
@@ -102,11 +113,16 @@ export class Fx {
   shards: Pool;
   puffs: Pool;
   flames: Pool;
+  notes: Pool;
   private beacons: THREE.Group[] = [];
   private columns: THREE.Mesh[] = [];
   private gulls: Gull[] = [];
   private dogs: { mesh: THREE.Mesh; t: number; from: THREE.Vector3; to: THREE.Vector3; active: boolean }[] = [];
   private acc = new Map<number, number>();
+  private bigK = new Map<number, number>(); // per problem: 0 = drawn small, 1 = drawn big (eases on escalation)
+  private active = new Set<number>();
+  private wearT: Float32Array;
+  private tmp = new THREE.Vector3();
   private cannonT = 0;
   private st: StadiumBuild;
   private colWater: THREE.MeshToonMaterial;
@@ -117,6 +133,11 @@ export class Fx {
     this.shards = new Pool(facet(new THREE.TetrahedronGeometry(0.9)), 420, root, -46, 0.4, 0);
     this.puffs = new Pool(facet(new THREE.IcosahedronGeometry(1.3, 0)), 140, root, 4, 0.9, 1.6);
     this.flames = new Pool(facet(new THREE.ConeGeometry(0.9, 2.4, 5)), 90, root, 14, 1.5, -0.6);
+    // music-note shards (Hums): a squashed faceted head on a stem, floating up
+    const noteHead = shape(new THREE.IcosahedronGeometry(0.42, 0), C.gold);
+    noteHead.scale(1.25, 0.9, 0.7);
+    this.notes = new Pool(mergeGeometries([noteHead, box(0.13, 1.1, 0.13, 0.42, 0.55, 0, C.gold), box(0.45, 0.14, 0.13, 0.62, 1.05, 0, C.gold)]), 48, root, 3, 1.4, 0);
+    this.wearT = new Float32Array(st.kiosks.length).map(() => Math.random() * 1.5);
 
     const bGeo = mergeGeometries([
       shape(new THREE.OctahedronGeometry(1.8, 0), C.trouble, 0, 0, 0),
@@ -196,21 +217,33 @@ export class Fx {
     }
   }
 
-  fixed(kind: string, x: number, z: number) {
+  fixed(kind: string, x: number, z: number, size: 'small' | 'big' = 'big') {
     const col = kind === 'geyser' ? [C.water, C.cream] : kind === 'foam' ? [C.cream, C.gold] : kind === 'gulls' ? [C.cream, C.cream, C.gold] : [C.gold, C.cream];
-    this.burst(x, 6, z, [...col, C.gold], 34, 30);
+    this.burst(x, 6, z, [...col, C.gold], size === 'small' ? 20 : 34, size === 'small' ? 24 : 30);
+  }
+
+  /** Small trouble just turned big: a 24-shard burst in trouble orange and the kind's color. */
+  escalated(p: Problem) {
+    const col = p.kind === 'geyser' ? C.water : p.kind === 'foam' || p.kind === 'gulls' ? C.cream : p.kind === 'cannon' ? C.home : C.gold;
+    this.burst(p.x, 10, p.z, [C.trouble, col, C.trouble], 24, 28);
   }
 
   update(sim: Sim, t: number, dt: number, cutaway: number) {
     this.shards.update(dt);
     this.puffs.update(dt);
     this.flames.update(dt);
+    this.notes.update(dt);
     // beacons + spectacles
     let bi = 0, ci = 0, gi = 0;
-    const active = new Set<number>();
+    const active = this.active;
+    active.clear();
     for (const p of sim.problems) {
       active.add(p.id);
       const intensity = Math.min(1, 0.5 + p.age / 20);
+      const want = p.size === 'big' ? 1 : 0;
+      let bk = this.bigK.get(p.id) ?? want;
+      bk += (want - bk) * Math.min(1, dt * 5);
+      this.bigK.set(p.id, bk);
       if (bi < this.beacons.length) {
         const b = this.beacons[bi++];
         b.visible = true;
@@ -219,19 +252,21 @@ export class Fx {
         const diamond = b.children[0] as THREE.Mesh;
         diamond.position.y = top;
         diamond.rotation.y = t * 2.5;
-        const pulse = 1 + Math.max(0, Math.sin(t * (6 + p.age * 0.3))) * 0.25;
+        const pulse = (1 + Math.max(0, Math.sin(t * (6 + p.age * 0.3))) * 0.25) * lerp(SMALL.beacon, 1, bk);
         diamond.scale.set(pulse, 1.4 * pulse, pulse);
         const pole = b.getObjectByName('pole') as THREE.Mesh;
         pole.position.y = top / 2;
         pole.scale.y = top;
         pole.visible = cutaway > 0.5;
       }
-      this.spectacle(p, t, dt, intensity, () => this.columns[ci++], () => this.gulls[gi++]);
+      this.spectacle(p, t, dt, intensity, bk, () => this.columns[ci++], () => this.gulls[gi++]);
     }
     for (; bi < this.beacons.length; bi++) this.beacons[bi].visible = false;
     for (; ci < this.columns.length; ci++) this.columns[ci].visible = false;
     for (; gi < this.gulls.length; gi++) this.gulls[gi].g.visible = false;
-    for (const k of [...this.acc.keys()]) if (!active.has(k)) this.acc.delete(k);
+    for (const k of this.acc.keys()) if (!active.has(k)) this.acc.delete(k);
+    for (const k of this.bigK.keys()) if (!active.has(k)) this.bigK.delete(k);
+    this.wear(dt);
 
     // hot dogs in flight
     for (const d of this.dogs) {
@@ -243,7 +278,7 @@ export class Fx {
         this.burst(d.to.x, d.to.y, d.to.z, [C.gold, C.bad], 8, 14);
         continue;
       }
-      const p = d.from.clone().lerp(d.to, d.t);
+      const p = this.tmp.copy(d.from).lerp(d.to, d.t);
       p.y += Math.sin(d.t * Math.PI) * 22;
       d.mesh.position.copy(p);
       d.mesh.rotation.set(t * 9, 0, t * 6);
@@ -262,33 +297,67 @@ export class Fx {
     this.acc.set(id, a);
   }
 
-  private spectacle(p: Problem, t: number, dt: number, k: number, col: () => THREE.Mesh | undefined, gull: () => Gull | undefined) {
+  // Failing stands drip (bath, beer) or spark (grills, merch) every ~1.5 s. Visible in the cutaway.
+  private wear(dt: number) {
     const R = Math.random;
+    const ks = this.st.kiosks;
+    for (let i = 0; i < ks.length; i++) {
+      const k = ks[i];
+      if (k.wear !== 'failing') continue;
+      this.wearT[i] -= dt;
+      if (this.wearT[i] > 0) continue;
+      this.wearT[i] = 1.2 + R() * 0.6;
+      // front edge of the counter, toward the field
+      const along = (R() - 0.5) * 4 * KIOSK_SCALE;
+      const x = k.pos.x - k.vDir.x * 1.6 * KIOSK_SCALE + k.uDir.x * along;
+      const z = k.pos.z - k.vDir.z * 1.6 * KIOSK_SCALE + k.uDir.z * along;
+      const y = 2.4 * KIOSK_SCALE;
+      if (k.type === 'bath' || k.type === 'beer') {
+        const c = k.type === 'bath' ? C.water : C.gold;
+        for (let n = 0; n < 3; n++) this.shards.spawn(x + (R() - 0.5) * 0.6, y - n * 0.5, z + (R() - 0.5) * 0.6, 0, -2 - n * 2, 0, 0.9, c, 0.42 - n * 0.06);
+      } else {
+        for (let n = 0; n < 6; n++) {
+          const a = R() * Math.PI * 2;
+          this.shards.spawn(x, y + 0.6, z, Math.cos(a) * 7, 9 + R() * 8, Math.sin(a) * 7, 0.5, n % 2 ? C.cream : C.gold, 0.32);
+        }
+      }
+    }
+  }
+
+  // b: 0 = small trouble, 1 = big (eased while escalating).
+  private spectacle(p: Problem, t: number, dt: number, k: number, b: number, col: () => THREE.Mesh | undefined, gull: () => Gull | undefined) {
+    const R = Math.random;
+    const rate = lerp(SMALL.rate, 1, b);
     switch (p.kind) {
       case 'geyser':
       case 'foam': {
         const c = col();
         if (!c) break;
         c.material = p.kind === 'geyser' ? this.colWater : this.colFoam;
-        const h = (19 + 9 * k) * (0.85 + Math.sin(t * 9 + p.id) * 0.15);
+        const h = (19 + 9 * k) * (0.85 + Math.sin(t * 9 + p.id) * 0.15) * lerp(SMALL.column, 1, b);
+        const w = lerp(0.6, 1, b);
         c.visible = true;
         c.position.set(p.x, h / 2, p.z);
-        c.scale.set(1 + Math.sin(t * 13) * 0.15, h, 1 + Math.cos(t * 11) * 0.15);
+        c.scale.set(w * (1 + Math.sin(t * 13) * 0.15), h, w * (1 + Math.cos(t * 11) * 0.15));
         const color = p.kind === 'geyser' ? C.water : C.cream;
-        this.emit(p.id, 30 * k, dt, () => {
+        const sp = lerp(0.6, 1, b);
+        this.emit(p.id, 30 * k * rate, dt, () => {
           const a = R() * Math.PI * 2;
-          this.shards.spawn(p.x, h, p.z, Math.cos(a) * 11, 8 + R() * 10, Math.sin(a) * 11, 1.3, color, 0.8 + R() * 0.7);
+          this.shards.spawn(p.x, h, p.z, Math.cos(a) * 11 * sp, (8 + R() * 10) * sp, Math.sin(a) * 11 * sp, 1.3, color, 0.8 + R() * 0.7);
         });
         break;
       }
-      case 'fire':
-        this.emit(p.id, 26 * k, dt, () => {
-          this.flames.spawn(p.x + (R() - 0.5) * 5, 3 + R(), p.z + (R() - 0.5) * 5, 0, 16 + R() * 8, 0, 0.75, R() < 0.6 ? C.trouble : C.gold, 1.6 + R() * 0.9);
-          if (R() < 0.4) this.puffs.spawn(p.x + (R() - 0.5) * 3, 9, p.z + (R() - 0.5) * 3, (R() - 0.5) * 2, 10 + R() * 4, (R() - 0.5) * 2, 2.8, C.asphalt, 1.6 + R() * 0.8);
+      case 'fire': {
+        const f = lerp(SMALL.flames, 1, b);
+        this.emit(p.id, 26 * k * rate, dt, () => {
+          this.flames.spawn(p.x + (R() - 0.5) * 5 * f, 3 + R(), p.z + (R() - 0.5) * 5 * f, 0, (16 + R() * 8) * f, 0, 0.75, R() < 0.6 ? C.trouble : C.gold, (1.6 + R() * 0.9) * f);
+          if (R() < 0.4) this.puffs.spawn(p.x + (R() - 0.5) * 3, 9 * f, p.z + (R() - 0.5) * 3, (R() - 0.5) * 2, 10 + R() * 4, (R() - 0.5) * 2, 2.8, C.asphalt, (1.6 + R() * 0.8) * f);
         });
         break;
+      }
       case 'gulls': {
-        for (let i = 0; i < 5; i++) {
+        const n = b < 0.5 ? SMALL.gulls : BIG_GULLS;
+        for (let i = 0; i < n; i++) {
           const g = gull();
           if (!g) break;
           g.g.visible = true;
@@ -305,7 +374,7 @@ export class Fx {
       }
       case 'cannon': {
         const target = this.st.sectionTop(p.sectionId ?? 4);
-        this.emit(p.id, 2.2, dt, () => {
+        this.emit(p.id, 2.2 * rate, dt, () => {
           const d = this.dogs.find((d) => !d.active);
           if (!d) return;
           d.active = true;
