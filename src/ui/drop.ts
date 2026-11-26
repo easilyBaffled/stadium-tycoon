@@ -24,6 +24,7 @@ export interface DropScene {
 
 export interface DragState {
   staffId: number;
+  pointerId: number; // the finger that lifted the token: only it moves or ends the drag
   x: number; // finger
   y: number;
   armed: boolean; // the finger has been lifted clear of the bench
@@ -54,8 +55,13 @@ export function dropTarget(x: number, y: number, s: DropScene): DropTarget {
   return post != null ? { kind: 'post', id: post } : CANCEL;
 }
 
-export function startDrag(staffId: number, x: number, y: number): DragState {
-  return { staffId, x, y, armed: false, target: CANCEL, lost: null };
+export function startDrag(staffId: number, x: number, y: number, pointerId: number): DragState {
+  return { staffId, pointerId, x, y, armed: false, target: CANCEL, lost: null };
+}
+
+/** True when this pointer is the one dragging. A second finger on the screen never moves or ends someone's drag. */
+export function ownsPointer(d: DragState | null, pointerId: number): d is DragState {
+  return !!d && d.pointerId === pointerId;
 }
 
 /**

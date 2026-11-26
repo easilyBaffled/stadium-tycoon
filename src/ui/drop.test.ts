@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { dropTarget, retarget, startDrag, GHOST_DY, TAG_LIFT, type DropScene, type DropTarget } from './drop.ts';
+import { dropTarget, retarget, startDrag, ownsPointer, GHOST_DY, TAG_LIFT, type DropScene, type DropTarget } from './drop.ts';
 
 // A tag (problem 7) whose body sits right above post E106, like trouble at a stand.
 const scene = (): DropScene => ({
@@ -31,7 +31,7 @@ test('assigned tags are skipped and radii are respected', () => {
 
 test('a tap (finger barely moved) is never a drop', () => {
   const [fx, fy] = at(188, 660);
-  const d = startDrag(0, fx, fy);
+  const d = startDrag(0, fx, fy, 1);
   retarget(d, scene(), () => true);
   assert.deepEqual(d.target, { kind: 'cancel' });
   d.x += 10;
@@ -43,7 +43,7 @@ test('a tap (finger barely moved) is never a drop', () => {
 // STAFF post (188, 672): when it's lifted, its ghost (188, 660) already sits on the STAFF ring.
 const TOKEN_Y = 730;
 function dragPath(from: readonly [number, number], path: readonly (readonly [number, number])[]): DropTarget {
-  const d = startDrag(1, from[0], from[1]);
+  const d = startDrag(1, from[0], from[1], 1);
   for (const [x, y] of path) {
     d.x = x;
     d.y = y;
@@ -65,7 +65,7 @@ test('17-40 px flicks off a token, up, sideways or diagonal, never drop (even wi
 test('a flick from a token under south-stand trouble does not grab the trouble', () => {
   const s = scene();
   s.tags = [{ id: 9, x: 188, y: 600, assigned: false }]; // tag body at 570: within 92 px of the lifted ghost
-  const d = startDrag(1, 188, TOKEN_Y);
+  const d = startDrag(1, 188, TOKEN_Y, 1);
   d.y = TOKEN_Y - 24;
   retarget(d, s, () => true);
   assert.deepEqual(d.target, { kind: 'cancel' });
@@ -83,7 +83,7 @@ test('a deliberate drag still reaches STAFF: lift off the bench, then set the gh
 
 test('a target that vanishes mid-drag cancels, without falling through to the post under it', () => {
   const [fx, fy] = at(300, 300 - TAG_LIFT);
-  const d = startDrag(2, 300, TOKEN_Y);
+  const d = startDrag(2, 300, TOKEN_Y, 1);
   d.y = fy;
   let open = true;
   retarget(d, scene(), () => open);
@@ -99,4 +99,12 @@ test('a target that vanishes mid-drag cancels, without falling through to the po
   d.y += 30; // a real move: targeting resumes (E106 is 30 px from the ghost now)
   retarget(d, gone, () => open);
   assert.deepEqual(d.target, { kind: 'post', id: 'E106' });
+});
+
+test('a drag belongs to the finger that started it: a second finger can neither move nor end it', () => {
+  const d = startDrag(3, 188, TOKEN_Y, 7);
+  assert.equal(d.pointerId, 7);
+  assert.equal(ownsPointer(d, 7), true);
+  assert.equal(ownsPointer(d, 8), false); // a second touch
+  assert.equal(ownsPointer(null, 7), false); // no drag in flight
 });

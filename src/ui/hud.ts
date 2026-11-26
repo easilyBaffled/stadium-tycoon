@@ -74,7 +74,8 @@ export class Hud {
   fontReady = false;
   tokens: Rect[] = []; // index = staff id
   presetButtons: Rect[] = [];
-  button: Rect | null = null;
+  button: Rect | null = null; // PLAY BALL, NEXT GAME DAY, TRY AGAIN
+  altButton: Rect | null = null; // SAME GAME, NEW CREW
   muteRect: Rect = { x: 0, y: 0, w: 0, h: 0 };
   bench: Rect = { x: 0, y: 0, w: 0, h: 0 }; // the bench panel, its STAFF tab included
   topBottom = 0; // y where the HUD's top block ends
@@ -92,6 +93,7 @@ export class Hud {
   sweep = -1;
   city = '';
   crewTitle = ''; // the chosen preset, shown on the posting screen
+  gameDay = 0; // the game's seed, shown on the presets screen so a game day can be replayed with another crew
 
   constructor(canvas: HTMLCanvasElement) {
     this.canvas = canvas;
@@ -146,6 +148,12 @@ export class Hud {
     else this.queue.push({ text, color, dur });
   }
 
+  /** A fresh game: its number, and the money counter starts from zero instead of draining from the last total. */
+  newGame(seed: number) {
+    this.gameDay = seed;
+    this.shownRevenue = 0;
+  }
+
   clearToasts() {
     this.bigs = [];
     this.queue.clear();
@@ -165,8 +173,8 @@ export class Hud {
     this.press = { kind: 'token', id, t: 0.18 };
   }
 
-  pressButton() {
-    this.press = { kind: 'button', id: 0, t: 0.18 };
+  pressButton(id = 0) {
+    this.press = { kind: 'button', id, t: 0.18 };
   }
 
   pressPreset(i: number) {
@@ -184,6 +192,10 @@ export class Hud {
 
   hitButton(x: number, y: number) {
     return !!this.button && inRect(this.button, x, y, 6);
+  }
+
+  hitAltButton(x: number, y: number) {
+    return !!this.altButton && inRect(this.altButton, x, y, 6);
   }
 
   hitPreset(x: number, y: number): number | null {
@@ -306,6 +318,7 @@ export class Hud {
     c.setTransform(this.dpr, 0, 0, this.dpr, 0, 0);
     c.clearRect(0, 0, this.w, this.h);
     this.button = null;
+    this.altButton = null;
     this.presetButtons = [];
     if (this.tokenCount !== sim.staff.length) this.layoutTokens(sim.staff.length);
     if (this.press) {
@@ -732,13 +745,17 @@ export class Hud {
     }
   }
 
-  private button_(label: string, cx: number, cy: number, w: number, fill: number) {
-    const p = this.press && this.press.kind === 'button' ? this.press.t / 0.18 : 0;
-    const h = 58 * (1 - p * 0.15);
+  // id 0 is the main button (58 px tall); id 1 the second, smaller one (48 px). Both keep 12+ px apart when stacked.
+  private button_(label: string, cx: number, cy: number, w: number, fill: number, id = 0) {
+    const H = id === 0 ? 58 : 48;
+    const p = this.press && this.press.kind === 'button' && this.press.id === id ? this.press.t / 0.18 : 0;
+    const h = H * (1 - p * 0.15);
     const ww = w * (1 + p * 0.08);
-    this.button = { x: cx - w / 2, y: cy - 29, w, h: 58 };
+    const r = { x: cx - w / 2, y: cy - H / 2, w, h: H };
+    if (id === 0) this.button = r;
+    else this.altButton = r;
     this.panel(cx - ww / 2, cy - h / 2 + p * 6, ww, h, fill, 12, 6 - p * 4, 3);
-    this.text(label, cx, cy + 2 + p * 6, this.fit(label, 26, ww - 24), C.cream, 'center', 3);
+    this.text(label, cx, cy + 2 + p * 6, this.fit(label, id === 0 ? 26 : 22, ww - 24), C.cream, 'center', 3);
   }
 
   // Title layout: the logo and the game-day banner. Returns the y under the banner.
@@ -759,10 +776,13 @@ export class Hud {
     this.text('TYCOON', 0, s1 * 0.95, s1, C.cream, 'center', 4);
     c.restore();
     const py = top + 40 + 64 * 1.7;
-    const banner = `GAME DAY: ${TEAM.home.name} vs ${TEAM.away.name}`;
-    this.panel(cx - 150, py, 300, 34, C.home, 8, 4, 3);
-    this.text(banner, cx, py + 18, this.fit(banner, 18, 280), C.cream, 'center', 2);
-    return py + 34;
+    // the game day's number: the same number is the same game, whichever crew runs it
+    const day = `GAME DAY #${this.gameDay}`;
+    const match = `${TEAM.home.name} vs ${TEAM.away.name}`;
+    this.panel(cx - 150, py, 300, 52, C.home, 8, 4, 3);
+    this.text(day, cx, py + 17, this.fit(day, 20, 280), C.gold, 'center', 2.5);
+    this.text(match, cx, py + 37, this.fit(match, 16, 280), C.cream, 'center', 2);
+    return py + 52;
   }
 
   private presets(t: number) {
@@ -837,7 +857,7 @@ export class Hud {
     c.fillRect(0, 0, this.w, this.h);
     const cx = this.w / 2;
     const pw = Math.min(this.w - 32, 340);
-    const ph = 340;
+    const ph = 408;
     const py = Math.max(this.topBottom + 10, this.h / 2 - ph / 2 - 20);
     this.panel(cx - pw / 2, py, pw, ph, C.cream, 14, 6, 3);
     this.panel(cx - 80, py - 20, 160, 40, C.home, 8, 4, 3);
@@ -862,7 +882,8 @@ export class Hud {
     });
     const hint = sim.stars >= 3 ? 'A PERFECT GAME DAY' : sim.mood < 45 ? '2 STARS: FINISH WITH FAN MOOD 45+' : `3 STARS: MOOD 70+ AND $${(REVENUE_TARGET / 1000).toFixed(0)}K+`;
     this.text(hint, cx, py + 252, this.fit(hint, 15, pw - 24), C.away, 'center', 0);
-    this.button_('NEXT GAME DAY', cx, py + ph - 40, pw - 60, C.good);
+    this.button_('NEXT GAME DAY', cx, py + 300, pw - 60, C.good);
+    this.button_('SAME GAME, NEW CREW', cx, py + 366, pw - 60, C.home, 1);
   }
 
   private relocated(t: number) {
@@ -882,6 +903,8 @@ export class Hud {
     this.panel(cx - 140, y + 30 + s * 1.7, 280, 40, C.away, 8, 4, 3);
     this.text(to, cx, y + 30 + s * 1.7 + 21, this.fit(to, 22, 260), C.cream);
     this.text('FAN MOOD HIT ZERO', cx, y + 30 + s * 1.7 + 70, 18, C.cream);
-    this.button_('TRY AGAIN', cx, this.h - this.safe.bottom - 70, Math.min(280, this.w - 60), C.good);
+    const bw = Math.min(280, this.w - 60);
+    this.button_('TRY AGAIN', cx, this.h - this.safe.bottom - 136, bw, C.good);
+    this.button_('SAME GAME, NEW CREW', cx, this.h - this.safe.bottom - 70, bw, C.home, 1);
   }
 }

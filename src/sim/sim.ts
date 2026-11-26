@@ -25,11 +25,6 @@ export const LINE_WORK_S = 10; // seconds on the register after clearing a line
 
 const PLAY_PHASES: readonly Phase[] = ['pregame', 'q1', 'q2', 'half', 'q3', 'q4'];
 
-export const PROBLEM_TITLE: Record<ProblemKind, string> = {
-  geyser: 'BATHROOM GEYSER', fire: 'GRILL FIRE', gulls: 'SEAGULL RAID', foam: 'TAP BLOWOUT',
-  cannon: 'HOT DOG CANNON JAMMED', line: 'LINE OUT THE DOOR',
-};
-
 const PRICE: Record<FacilityType, number> = { dogs: 90, beer: 120, merch: 260, bath: 0 };
 const RATE: Record<FacilityType, number> = { dogs: 0.52, beer: 0.58, merch: 0.38, bath: 0.78 };
 const WALK_SPEED = 14;

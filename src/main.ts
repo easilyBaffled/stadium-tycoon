@@ -16,7 +16,7 @@ import { Fx } from './render/fx.ts';
 import { PostMarkers, type PostScreen } from './render/posts.ts';
 import { toon, addOutline, outlineUniforms, rimUniform } from './render/toon.ts';
 import { Hud, SPEC_TITLE, type Screen, type Tag } from './ui/hud.ts';
-import { retarget, startDrag, type DragState, type DropScene } from './ui/drop.ts';
+import { retarget, startDrag, ownsPointer, type DragState, type DropScene } from './ui/drop.ts';
 import { GameAudio } from './audio/audio.ts';
 
 // ---- debug / verification params ----
@@ -77,6 +77,7 @@ const applyWear = () => sim.infra.wear.forEach((w, fid) => stadium.setWear(fid, 
 applyWear();
 const hud = new Hud(hudCanvas);
 hud.crewTitle = preset.title;
+hud.newGame(seed);
 const audio = new GameAudio();
 
 // ---- Kenney props (CC0): tailgate tents and the moving trucks ----
@@ -231,6 +232,7 @@ function newSim(p: Preset) {
   staffViz = new StaffViz(sim, scene, vizDeps);
   applyWear();
   hud.crewTitle = p.title;
+  hud.newGame(seed);
 }
 
 function choosePreset(i: number) {
@@ -240,7 +242,7 @@ function choosePreset(i: number) {
 
 function startGame() {
   screen = 'play';
-  drag = null;
+  cancelDrag();
   audio.unlock();
   sim.start();
   for (let i = 0; i < SKIP / TICK && sim.phase !== 'final' && sim.phase !== 'relocated'; i++) {
@@ -251,8 +253,10 @@ function startGame() {
   if (SKIP) hud.clearToasts();
 }
 
-function nextGameDay() {
-  seed = (seed * 31 + 7) % 1000003;
+// Back to the presets screen after a game. NEXT GAME DAY / TRY AGAIN rolls a new game; SAME GAME, NEW CREW keeps
+// the seed so the same game day can be replayed with another crew.
+function backToPresets(newSeed: boolean) {
+  if (newSeed) seed = (seed * 31 + 7) % 1000003;
   newSim(preset);
   night = 0;
   lightsStep = -1;
@@ -260,7 +264,7 @@ function nextGameDay() {
   finalDelay = -1;
   vansT = -1;
   trucks.forEach((t, i) => t && t.position.set(-20 + i * 10, 0, 101));
-  drag = null;
+  cancelDrag();
   hud.clearToasts();
   screen = 'presets';
 }
@@ -303,6 +307,7 @@ function handle(e: SimEvent) {
       }
       if (e.phase === 'q4') hud.toast('FOURTH QUARTER', C.home, false);
       if (e.phase === 'final') {
+        cancelDrag(); // the final whistle ends any drag: token back, stadium solid again under the FINAL card
         finalDelay = 1.4;
         hud.toast('FINAL WHISTLE', C.cream, true, undefined, 1.4);
       }
@@ -383,7 +388,7 @@ function handle(e: SimEvent) {
       night = 1;
       applyLight(1);
       vansT = 0;
-      drag = null;
+      cancelDrag();
       audio.vans();
       break;
     case 'final':
@@ -398,14 +403,21 @@ function pointer(e: PointerEvent) {
   return { x: e.clientX - r.left, y: e.clientY - r.top };
 }
 
+const landscape = () => window.innerWidth > window.innerHeight * 1.05; // the rotate prompt covers everything
 const dropScene = (): DropScene => ({ bench: hud.bench, tags, posts });
 const openProblem = (id: number) => sim.problems.some((p) => p.id === id && p.staffId == null);
+
+// Drop the drag without doing anything: the token springs back onto the bench and the cutaway fades.
+function cancelDrag() {
+  if (drag) hud.pressToken(drag.staffId);
+  drag = null;
+}
 
 hudCanvas.addEventListener('pointerdown', (e) => {
   e.preventDefault();
   const p = pointer(e);
   audio.unlock();
-  if (switching || drag) return;
+  if (switching || drag || landscape()) return; // one finger drags at a time; nothing under the rotate prompt
   if (screen === 'presets') {
     const i = hud.hitPreset(p.x, p.y);
     if (i != null) {
@@ -415,14 +427,18 @@ hudCanvas.addEventListener('pointerdown', (e) => {
     return;
   }
   if (screen === 'final' || screen === 'relocated') {
-    if (hud.hitButton(p.x, p.y) && (screen === 'relocated' || finalDelay < 0)) {
-      hud.pressButton();
-      later(nextGameDay);
+    if (screen === 'final' && finalDelay >= 0) return;
+    if (hud.hitButton(p.x, p.y)) {
+      hud.pressButton(0);
+      later(() => backToPresets(true));
+    } else if (hud.hitAltButton(p.x, p.y)) {
+      hud.pressButton(1);
+      later(() => backToPresets(false));
     }
     return;
   }
   if (screen === 'posting' && hud.hitButton(p.x, p.y)) {
-    hud.pressButton();
+    hud.pressButton(0);
     later(startGame);
     return;
   }
@@ -433,15 +449,16 @@ hudCanvas.addEventListener('pointerdown', (e) => {
   }
   const id = hud.hitToken(p.x, p.y);
   if (id != null && (screen === 'posting' || sim.canAssign(id))) {
-    drag = startDrag(id, p.x, p.y);
+    drag = startDrag(id, p.x, p.y, e.pointerId);
     hud.pressToken(id);
     audio.pickup();
     hudCanvas.setPointerCapture(e.pointerId);
   }
 });
 
+// Only the finger that lifted the token moves or ends the drag; a second touch is ignored.
 hudCanvas.addEventListener('pointermove', (e) => {
-  if (!drag) return;
+  if (!ownsPointer(drag, e.pointerId)) return;
   const p = pointer(e);
   drag.x = p.x;
   drag.y = p.y;
@@ -450,7 +467,8 @@ hudCanvas.addEventListener('pointermove', (e) => {
 
 // Release: do what the target shown says, if it still holds. Anything else springs the token back.
 function endDrag(e: PointerEvent) {
-  if (!drag) return;
+  if (!ownsPointer(drag, e.pointerId)) return;
+  if (landscape()) return cancelDrag(); // released under the rotate prompt: the player can't see what they'd hit
   const p = pointer(e);
   drag.x = p.x;
   drag.y = p.y;
@@ -469,9 +487,8 @@ function endDrag(e: PointerEvent) {
   if (!ok) hud.pressToken(staffId); // spring back onto the bench
 }
 hudCanvas.addEventListener('pointerup', endDrag);
-hudCanvas.addEventListener('pointercancel', () => {
-  if (drag) hud.pressToken(drag.staffId);
-  drag = null;
+hudCanvas.addEventListener('pointercancel', (e) => {
+  if (ownsPointer(drag, e.pointerId)) cancelDrag();
 });
 
 // ---- frame ----
@@ -495,8 +512,7 @@ function frame(now: number) {
   }
   animT += dt;
 
-  const landscape = window.innerWidth > window.innerHeight * 1.05; // the rotate prompt pauses play
-  if ((screen === 'play' || screen === 'final') && !landscape) {
+  if ((screen === 'play' || screen === 'final') && !landscape()) { // the rotate prompt pauses play
     acc += dt * SPEED;
     let guard = 0;
     while (acc >= TICK && guard++ < 400) {
@@ -592,6 +608,8 @@ requestAnimationFrame(frame);
   get tags() { return tags; },
   get frames() { return frames; },
   get drag() { return drag; },
+  get cut() { return cut; },
+  get seed() { return seed; },
   get props() { return trucks.filter(Boolean).length; },
   get info() { return { calls: renderer.info.render.calls, tris: renderer.info.render.triangles }; },
   postScreens: () => postMarkers.screenPositions(camera, hud.w, hud.h),

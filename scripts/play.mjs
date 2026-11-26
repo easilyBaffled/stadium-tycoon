@@ -1,14 +1,16 @@
-// Real-input verification with touch events: pick a preset, post the crew, then five drop checks (PASS/FAIL),
-// then play the round out dragging staff onto trouble. `--shots` saves @2x screenshots to /tmp/shots.
+// Real-input verification with touch events: pick a preset, post the crew, then the drop checks (PASS/FAIL),
+// then play the round out dragging staff onto trouble, then the end-of-game checks on a second page.
+// `--shots` saves @2x screenshots to /tmp/shots.
 import puppeteer from 'puppeteer-core';
 const SHOTS = process.argv.includes('--shots');
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 const browser = await puppeteer.launch({ executablePath: '/usr/bin/google-chrome', headless: 'new',
   args: ['--no-sandbox', '--use-angle=swiftshader', '--enable-unsafe-swiftshader', '--ignore-gpu-blocklist'] });
-const page = await browser.newPage();
+const PORTRAIT = { width: 375, height: 812, deviceScaleFactor: SHOTS ? 2 : 1, isMobile: true, hasTouch: true };
+let page = await browser.newPage();
 const errs = [];
 page.on('pageerror', (e) => errs.push(e.message));
-await page.setViewport({ width: 375, height: 812, deviceScaleFactor: SHOTS ? 2 : 1, isMobile: true, hasTouch: true });
+await page.setViewport(PORTRAIT);
 await page.goto('http://localhost:4173/?seed=21&speed=6', { waitUntil: 'load' });
 
 const G = (fn, arg) => page.evaluate(fn, arg);
@@ -64,6 +66,20 @@ const spy = () => G(() => {
   }
 });
 const calls = () => G(() => window.__calls);
+const freeze = () => G(() => { const s = window.__game.sim; s.__tick = s.tick; s.tick = () => {}; }); // an exact compare
+const unfreeze = () => G(() => { const s = window.__game.sim; s.tick = s.__tick; delete s.__tick; });
+const dragNow = () => G(() => { const d = window.__game.drag; return d && { staffId: d.staffId, x: d.x, y: d.y, target: { ...d.target } }; });
+// Move a held touch in steps (Chrome coalesces moves to frames).
+async function slide(h, from, to, steps = 6) {
+  for (let k = 1; k <= steps; k++) await h.move(from.x + ((to.x - from.x) * k) / steps, from.y + ((to.y - from.y) * k) / steps);
+}
+// Posts a straight slide can drop on (the finger ends above the bench, so the drag arms), clear of open trouble
+// (a tag would win the drop), sorted farthest from `from` first.
+const reachablePosts = (s, from, skip) => {
+  const open = s.tags.filter((t) => !t.assigned).map(tagBody);
+  const ok = (p) => p.id !== skip && p.y + 70 < s.bench.y - 30 && open.every((b) => Math.hypot(b.x - p.x, b.y - p.y) > 120);
+  return s.posts.filter(ok).sort((a, b) => Math.hypot(b.x - from.x, b.y - from.y) - Math.hypot(a.x - from.x, a.y - from.y));
+};
 
 // ---- (a) presets -> posting -> drag Dee (token 1) to E106 -> PLAY BALL ----
 await until(() => window.__game && window.__game.screen === 'presets', 15000);
@@ -99,7 +115,7 @@ st = await state();
 
 // ---- (d) drag out and back onto the bench: nothing in sim.staff changes ----
 {
-  await G(() => { const s = window.__game.sim; s.__tick = s.tick; s.tick = () => {}; }); // freeze the sim for an exact compare
+  await freeze();
   await spy();
   st = await state();
   const who = st.staff.find((s) => s.idle);
@@ -110,7 +126,7 @@ st = await state();
   await drag(from, benchSpot, { via: { x: from.x, y: from.y - 220 }, beforeEnd: async () => { await settle(benchSpot); hint = await G(() => window.__game.drag?.target.kind); } });
   const after = await G(() => JSON.stringify(window.__game.sim.staff));
   const c = await calls();
-  await G(() => { const s = window.__game.sim; s.tick = s.__tick; delete s.__tick; });
+  await unfreeze();
   check('(d) release over the bench', before === after && c.length === 0 && hint === 'cancel', `target=${hint}, commands=${c.length}, staff unchanged=${before === after}`);
 }
 
@@ -175,6 +191,80 @@ const waitTrouble = (prefer) => until(() => {
   check('(e) target vanishes mid-drag', ok, `aimed=${JSON.stringify(aimed)}, pageerrors=${errs.length - errsBefore}, commands=${c.length}, ${who?.name} state=${after.state}`);
 }
 
+// ---- (f) a second finger mid-drag: it neither moves nor ends the drag; the real drag still lands ----
+{
+  await freeze(); // nothing in the sim changes under the fingers
+  await spy();
+  st = await state();
+  const who = st.staff.find((s) => s.idle);
+  const from = st.posts.find((p) => p.id === who.postId);
+  const [to] = reachablePosts(st, from, who.postId);
+  const other = reachablePosts(st, to, who.postId).find((p) => p.id !== to.id); // far from `to`
+  const tok = centre(st.tokens[who.id]);
+  const f1 = fingerFor(to.x, to.y);
+  const h1 = await page.touchscreen.touchStart(tok.x, tok.y);
+  await slide(h1, tok, f1);
+  await settle(f1);
+  const aimed = await dragNow();
+  // a second finger lands on the field, slides over another post, then lifts
+  const mid = { x: 187, y: 400 };
+  const h2 = await page.touchscreen.touchStart(mid.x, mid.y);
+  await slide(h2, mid, fingerFor(other.x, other.y));
+  await sleep(300);
+  const during = await dragNow();
+  await h2.end();
+  await sleep(300);
+  const afterLift = await dragNow();
+  const c0 = (await calls()).length;
+  await h1.end();
+  await sleep(100);
+  const c1 = await calls();
+  const after = await G((id) => ({ state: window.__game.sim.staff[id].state, postId: window.__game.sim.staff[id].postId }), who.id);
+  await unfreeze();
+  const same = (d) => !!d && d.staffId === who.id && Math.abs(d.x - f1.x) < 1 && Math.abs(d.y - f1.y) < 1 && d.target.kind === 'post' && d.target.id === to.id;
+  const ok = same(aimed) && same(during) && same(afterLift) && c0 === 0 && c1.length === 1 && c1[0][0] === 'moveTo' && c1[0][1] === who.id && c1[0][2] === to.id && after.postId === to.id;
+  check('(f) a second touch mid-drag is ignored', ok,
+    `${who.name} -> ${to.id} (2nd finger over ${other.id}): during=${JSON.stringify(during?.target)} @${during?.x.toFixed(0)},${during?.y.toFixed(0)}, ` +
+    `after 2nd lifts=${JSON.stringify(afterLift?.target)}, commands before/after release=${c0}/${JSON.stringify(c1)}, state=${after.state} ${after.postId}`);
+}
+
+// ---- (g) under the rotate prompt: a held drag released in landscape commits nothing; a tap starts nothing ----
+{
+  await freeze();
+  await spy();
+  st = await state();
+  const who = st.staff.find((s) => s.idle);
+  const from = st.posts.find((p) => p.id === who.postId);
+  const [to] = reachablePosts(st, from, who.postId);
+  const before = await G(() => JSON.stringify(window.__game.sim.staff));
+  const tok = centre(st.tokens[who.id]);
+  const f1 = fingerFor(to.x, to.y);
+  const h = await page.touchscreen.touchStart(tok.x, tok.y);
+  await slide(h, tok, f1);
+  await settle(f1);
+  const aimed = await dragNow();
+  await page.setViewport({ ...PORTRAIT, width: 812, height: 375 });
+  await until(() => innerWidth > innerHeight, 4000);
+  await sleep(300);
+  const held = !!(await dragNow()); // still held when the phone turned (so the release below is what cancels it)
+  await h.end();
+  await sleep(200);
+  const released = await dragNow();
+  const lt = await G(() => window.__game.hud.tokens[0]); // where a token sits in the landscape layout
+  const h2 = await page.touchscreen.touchStart(lt.x + lt.w / 2, lt.y + lt.h / 2);
+  await sleep(200);
+  const tapped = await dragNow();
+  await h2.end();
+  await page.setViewport(PORTRAIT);
+  await until(() => innerWidth < innerHeight, 4000);
+  await sleep(300);
+  const after = await G(() => JSON.stringify(window.__game.sim.staff));
+  const c = await calls();
+  await unfreeze();
+  check('(g) landscape: release cancels, tap ignored', aimed?.target.kind === 'post' && held && !released && !tapped && c.length === 0 && before === after,
+    `aimed=${JSON.stringify(aimed?.target)}, held after turning=${held}, drag after release=${!!released}, drag from landscape tap=${!!tapped}, commands=${c.length}, staff unchanged=${before === after}`);
+}
+
 // ---- play the round out (one full round by touch) ----
 let assigned = 0, tries = 0, toastShot = false;
 const kindOf = { geyser: 'plumbing', foam: 'taps', fire: 'grills', gulls: 'netting', cannon: 'cannon', line: 'service' };
@@ -202,9 +292,82 @@ if (SHOTS) await page.screenshot({ path: '/tmp/shots/t10-play-end.png' });
 // NEXT GAME DAY / TRY AGAIN goes back to the presets screen
 await sleep(2000);
 const endBtn = await G(() => window.__game.hud.button);
+const seed0 = await G(() => window.__game.seed);
 if (endBtn) await tap(centre(endBtn));
 const back = await until(() => window.__game.screen === 'presets', 4000);
-console.log('INFO next game day -> presets:', !!back);
+console.log('INFO next game day -> presets:', !!back, 'seed', seed0, '->', await G(() => window.__game.seed));
 console.log('INFO assigned via touch:', assigned, 'pageerrors:', errs);
+await page.close();
+
+// ---- page 2: the end of a game ----
+// Test-only fast-forward: pin fan mood so the idle crew can't get the team moved, tick to `t` sim seconds, and drop
+// the events on the floor (no flood of toasts). The page's own loop plays the last seconds and the final whistle.
+const ffwd = (t) => G((t) => {
+  const s = window.__game.sim;
+  Object.defineProperty(s, 'mood', { configurable: true, get: () => 70, set: () => {} });
+  while (s.time < t && s.phase !== 'final') { s.tick(1 / 30); s.drainEvents(); }
+  return { phase: s.phase, time: s.time };
+}, t);
+page = await browser.newPage();
+page.on('pageerror', (e) => errs.push(e.message));
+await page.setViewport(PORTRAIT);
+await page.goto('http://localhost:4173/?seed=21&preset=deepBench&autostart&speed=6', { waitUntil: 'load' });
+await until(() => window.__game && window.__game.screen === 'play', 15000);
+
+// ---- (h) a drag held through the final whistle is dropped at once: no ghost or cutaway over the FINAL card ----
+{
+  const at = await ffwd(155); // the final whistle is at 166 s
+  await spy();
+  st = await state();
+  const who = st.staff.find((s) => s.idle);
+  const tok = centre(st.tokens[who.id]);
+  const up = { x: tok.x, y: tok.y - 260 };
+  const h = await page.touchscreen.touchStart(tok.x, tok.y);
+  await slide(h, tok, up);
+  await settle(up);
+  const held = !!(await dragNow());
+  const whistle = await until(() => ['final', 'relocated'].includes(window.__game.sim.phase) && { phase: window.__game.sim.phase, drag: !!window.__game.drag }, 20000);
+  await until(() => window.__game.cut === 0, 4000);
+  const cut = await G(() => window.__game.cut);
+  const target = await G((id) => { const m = window.__game.sim.staff[id]; return `${m.state} ${m.postId}`; }, who.id);
+  await h.end(); // the finger lifts long after the whistle
+  await sleep(200);
+  const c = await calls();
+  const after = await G((id) => { const m = window.__game.sim.staff[id]; return `${m.state} ${m.postId}`; }, who.id);
+  check('(h) the final whistle drops a held drag', held && !!whistle && !whistle.drag && cut === 0 && c.length === 0 && after === target,
+    `ffwd to ${at.time.toFixed(1)}s ${at.phase}; held=${held}; at ${whistle?.phase}: drag=${whistle?.drag}; cutaway=${cut}; commands after lifting=${c.length}; ${who.name} ${target} -> ${after}`);
+}
+
+// ---- (i) SAME GAME, NEW CREW keeps the game day; NEXT GAME DAY rolls a new one ----
+{
+  const card = await until(() => ['final', 'relocated'].includes(window.__game.screen) && window.__game.hud.altButton && window.__game.screen, 15000);
+  const seed = await G(() => window.__game.seed);
+  const [b1, b2] = await G(() => [window.__game.hud.button, window.__game.hud.altButton]);
+  const gap = b1 && b2 ? b2.y - (b1.y + b1.h) : null;
+  if (SHOTS) await page.screenshot({ path: '/tmp/shots/t10-final-buttons.png' });
+  if (b2) await tap(centre(b2));
+  const same = b2 && await until(() => window.__game.screen === 'presets' && { seed: window.__game.seed, simSeed: window.__game.sim.seed, day: window.__game.hud.gameDay }, 4000);
+  await sleep(300);
+  if (SHOTS) await page.screenshot({ path: '/tmp/shots/t10-presets-gameday.png' });
+  // play it again with another crew, to its end
+  const presetBtn = same && await G(() => window.__game.hud.presetButtons[2]);
+  if (presetBtn) await tap(centre(presetBtn));
+  const posting2 = presetBtn && await until(() => window.__game.screen === 'posting');
+  const crew = await G(() => window.__game.hud.crewTitle);
+  const money = await G(() => window.__game.hud.shownRevenue); // the counter starts the new game at $0
+  if (posting2) await tap(centre(await G(() => window.__game.hud.button)));
+  const replay = posting2 && await until(() => window.__game.screen === 'play');
+  const replaySeed = await G(() => window.__game.sim.seed);
+  if (replay) await ffwd(165);
+  const end2 = replay && await until(() => ['final', 'relocated'].includes(window.__game.screen) && window.__game.hud.button, 20000);
+  if (end2) await tap(centre(end2));
+  const next = end2 && await until(() => window.__game.screen === 'presets' && { seed: window.__game.seed, day: window.__game.hud.gameDay }, 4000);
+  const ok = !!card && b1?.h >= 44 && b2?.h >= 44 && gap >= 12 && same?.seed === seed && same.simSeed === seed && same.day === seed &&
+    replaySeed === seed && money === 0 && !!next && next.seed !== seed && next.day === next.seed;
+  check('(i) SAME GAME, NEW CREW / NEXT GAME DAY', ok,
+    `on ${card}: buttons ${b1?.h}px + ${b2?.h}px, ${gap}px apart; same game -> presets seed ${seed} -> ${same?.seed} (GAME DAY #${same?.day}); ` +
+    `replayed with ${crew} on seed ${replaySeed} (money counter at posting: $${money}); next game day -> seed ${next?.seed} (GAME DAY #${next?.day})`);
+}
+console.log('INFO pageerrors (both pages):', errs);
 console.log(`${results.filter(Boolean).length}/${results.length} checks passed`);
 await browser.close();

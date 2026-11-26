@@ -45,6 +45,6 @@ The game reached FINAL: Possums 13, Moose 10, 3 stars, "A perfect game day".
 - **Sound is not verified.** Web Audio is synthesized and unlocked on first tap; it cannot be heard headless.
 - **`speed=6` relocation note:** the full round with `speed=6` relocates because SwiftShader can't keep up with the sim. At `speed=2` it finishes. This is a headless artifact; the balance script covers sim logic separately.
 - The only console error is a favicon 404 from the local preview server.
-- The sidebar "STAFF" bench shows six tokens only on the posting screen; mid-game it shows idle staff, as designed.
+- The "STAFF" bench at the bottom shows the whole crew (one token per staffer, up to six) on the posting screen and mid-game alike. Mid-game, staff who are running to or fixing trouble stay on the bench but are dimmed (with a progress bar while fixing) and cannot be dragged; posted and moving staff stay bright and draggable.
 
 **VERDICT: PASS**
