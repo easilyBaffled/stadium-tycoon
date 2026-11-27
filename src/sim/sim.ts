@@ -3,7 +3,8 @@ import { SECTIONS, FACILITIES, CANNON, dist, type FacilityType, type FacilityDef
 import { rollGameScript, QUARTER_LEN, PLAY_TIME, pts, type GameScript, type Team, type Drive } from './gameScript.ts';
 import { KIND_OF, FACILITY_KINDS, type ProblemKind, type Size } from './kinds.ts';
 import { mulberry32, range, weighted, pick, type Rng } from './rng.ts';
-import { makeStaff, runSpeed, fixSeconds, bankXp, type StaffMember } from './staff.ts';
+import { makeStaff, runSpeed, fixSeconds, bankXp, type StaffMember, type Level } from './staff.ts';
+import { CLUTCH, canClutch, clutchOdds } from './clutch.ts';
 import {
   hesitation, moodBonus, refixChance, addQuirk, earnOnFix, earnOnArrive, earnAtPhaseEnd, marathonerOf, type FixContext, type QuirkId,
 } from './quirks.ts';
@@ -80,6 +81,7 @@ export type SimEvent =
   | { type: 'arrived'; staffId: number }
   | { type: 'moved'; staffId: number; postId: string }
   | { type: 'quirk'; staffId: number; quirk: QuirkId }
+  | { type: 'clutch'; staffId: number; level: Level }
   | { type: 'gaveup'; sectionId: number }
   | { type: 'relocated' }
   | { type: 'final'; stars: number };
@@ -110,6 +112,12 @@ export class Sim {
   private scoredDrives = 0;
   private lastHomeTD = -Infinity; // sim time of the last home touchdown
   private spot: number[] = []; // standing-spot index each staffer holds at its post
+  /** The staffer whose clutch level-up fired this game; at most one per game. */
+  clutchHero: number | null = null;
+  /** Test-only: used instead of this.r() for the clutch roll when set. */
+  debugClutchRoll?: number;
+  // A clutch that won its roll and fires at half progress; only counts while that staffer is still on that problem.
+  private clutchPending: { staffId: number; problemId: number } | null = null;
   /** Test-only: overrides refixChance(quirks) for the Speed Demon refix roll when set. */
   debugRefixChance?: number;
 
@@ -603,6 +611,7 @@ export class Sim {
     s.state = 'work';
     this.events.push({ type: 'arrived', staffId: s.id });
     this.quirk(s, earnOnArrive(s, { kind: KIND_OF[p.kind], size: p.size, age: p.age }));
+    if (p.kind !== 'line') this.rollClutch(s, p);
     if (p.kind === 'line') {
       const f = this.facilities[p.facilityId!];
       s.workT = LINE_WORK_S;
@@ -628,10 +637,26 @@ export class Sim {
       return;
     }
     p.progress += dt / fixSeconds(s, KIND_OF[p.kind], p.size, this.fixCtx());
+    const c = this.clutchPending;
+    if (c && c.staffId === s.id && c.problemId === p.id && p.progress >= CLUTCH.at) {
+      this.clutchPending = null;
+      this.clutchHero = s.id;
+      s.lv = (s.lv + 1) as Level; // one level, no specialty; the rest of this fix runs at the new speed
+      this.events.push({ type: 'clutch', staffId: s.id, level: s.lv });
+    }
     if (p.progress >= 1) {
       this.resolve(p, s);
       this.repost(s, p.x, p.z);
     }
+  }
+
+  // One roll when a fix starts. The odds climb as the crowd sinks; the rng is only drawn when he's eligible.
+  private rollClutch(s: StaffMember, p: Problem) {
+    const c = this.clutchPending;
+    const live = !!c && this.staff[c.staffId].problemId === c.problemId;
+    if (this.clutchHero != null || live || !canClutch(s, p.size, this.mood)) return;
+    const roll = this.debugClutchRoll ?? this.r();
+    if (roll < clutchOdds(this.mood)) this.clutchPending = { staffId: s.id, problemId: p.id };
   }
 
   // After a job: the nearest post becomes theirs and they walk to its next free spot. No staff-room trip.

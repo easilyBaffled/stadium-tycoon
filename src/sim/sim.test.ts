@@ -6,7 +6,7 @@ import { postById, nearestPost, standingSpot } from './posts.ts';
 import { presetById, type Preset } from './presets.ts';
 import { dist } from './layout.ts';
 import { FACILITY_KINDS } from './kinds.ts';
-import { level, specialtyReady } from './staff.ts';
+import { level, specialtyReady, bankXp } from './staff.ts';
 
 // Ticks until pred() holds, collecting every event on the way. Throws after maxS sim seconds.
 function tickUntil(sim: Sim, pred: () => boolean, maxS = 60, out: SimEvent[] = []): SimEvent[] {
@@ -495,4 +495,100 @@ test('with the spectacle cap binding, every stand still gets trouble', () => {
   }
   const hosts = sim.facilities.filter(f => FACILITY_KINDS[f.def.type].length > 0).map(f => f.def.id);
   for (const id of hosts) assert.ok(hit.has(id), `stand ${id} never got trouble`);
+});
+
+// ---- clutch level-ups ----
+const baths = (sim: Sim) => sim.facilities.filter(f => FACILITY_KINDS[f.def.type].includes('geyser')).map(f => f.def.id);
+const clutches = (ev: SimEvent[]) => ev.filter(e => e.type === 'clutch');
+function clutchSim(roll: number, banked = true): Sim {
+  const sim = new Sim(1, { pressure: 0 });
+  sim.start();
+  sim.debugClutchRoll = roll;
+  if (banked) bankXp(sim.staff[1], 'plumbing', 6); // Dee: Lv2 banked, still Lv1
+  return sim;
+}
+// Assign Dee (or `who`) to a fresh geyser and tick until it's fixed, holding mood at `mood` (or per moodFn).
+function fixGeyser(sim: Sim, ev: SimEvent[], mood: number | (() => number), size: 'big' | 'small' = 'big', who = 1, at = baths(sim)[0]) {
+  const p = sim.debugAddProblem('geyser', at, size);
+  assert.equal(sim.assign(who, p.id), true);
+  tickUntil(sim, () => { sim.mood = typeof mood === 'number' ? mood : mood(); return fixedOf(ev, p.id); }, 60, ev);
+  return p;
+}
+
+test('clutch: banked Dee on a big geyser at mood 10 levels up halfway through', () => {
+  const sim = clutchSim(0);
+  const ev: SimEvent[] = [];
+  const p = sim.debugAddProblem('geyser', baths(sim)[0], 'big');
+  assert.equal(sim.assign(1, p.id), true);
+  let firedAt = -1;
+  tickUntil(sim, () => { sim.mood = 10; if (firedAt < 0 && sim.clutchHero === 1) firedAt = p.progress; return fixedOf(ev, p.id); }, 60, ev);
+  assert.deepEqual(clutches(ev), [{ type: 'clutch', staffId: 1, level: 2 }]);
+  assert.ok(ev.findIndex(e => e.type === 'clutch') < ev.findIndex(e => e.type === 'fixed' && e.id === p.id));
+  assert.ok(firedAt >= 0.5 && firedAt < 0.6, `fired at progress ${firedAt}`);
+  assert.equal(level(sim.staff[1]), 2);
+  assert.deepEqual(sim.staff[1].specialties, []);
+  assert.equal(sim.clutchHero, 1);
+});
+
+test('no clutch above the danger line', () => {
+  // Held at 26: a big problem drains mood inside the tick before the arrival roll; exact 25 is pinned in clutch.test.ts.
+  const sim = clutchSim(0); const ev: SimEvent[] = [];
+  fixGeyser(sim, ev, 26);
+  assert.deepEqual(clutches(ev), []); assert.equal(level(sim.staff[1]), 1);
+});
+
+test('no clutch without banked xp', () => {
+  const sim = clutchSim(0, false); const ev: SimEvent[] = [];
+  fixGeyser(sim, ev, 10);
+  assert.deepEqual(clutches(ev), []); assert.equal(level(sim.staff[1]), 1);
+});
+
+test('no clutch on small trouble', () => {
+  const sim = clutchSim(0); const ev: SimEvent[] = [];
+  fixGeyser(sim, ev, 10, 'small');
+  assert.deepEqual(clutches(ev), []);
+});
+
+test('a missed roll means no clutch on that fix', () => {
+  const sim = clutchSim(0.99); const ev: SimEvent[] = [];
+  fixGeyser(sim, ev, 5);
+  assert.deepEqual(clutches(ev), []); assert.equal(sim.clutchHero, null);
+});
+
+test('at most one clutch per game', () => {
+  const sim = clutchSim(0); const ev: SimEvent[] = [];
+  fixGeyser(sim, ev, 10);
+  bankXp(sim.staff[1], 'plumbing', 3); // 12 total: Lv3 banked, Lv2 applied
+  fixGeyser(sim, ev, 10);
+  assert.equal(clutches(ev).length, 1); assert.equal(level(sim.staff[1]), 2);
+});
+
+test('two banked staffers at once: one clutch', () => {
+  const sim = clutchSim(0); const ev: SimEvent[] = [];
+  bankXp(sim.staff[3], 'plumbing', 6);
+  const [a, b] = baths(sim);
+  const pa = sim.debugAddProblem('geyser', a, 'big');
+  const pb = sim.debugAddProblem('geyser', b, 'big');
+  assert.equal(sim.assign(1, pa.id), true); assert.equal(sim.assign(3, pb.id), true);
+  tickUntil(sim, () => { sim.mood = 10; return fixedOf(ev, pa.id) && fixedOf(ev, pb.id); }, 90, ev);
+  assert.equal(clutches(ev).length, 1);
+});
+
+test('a pending clutch dies with its problem', () => {
+  const sim = clutchSim(0); const ev: SimEvent[] = [];
+  const p = sim.debugAddProblem('geyser', baths(sim)[0], 'big');
+  assert.equal(sim.assign(1, p.id), true);
+  tickUntil(sim, () => { sim.mood = 10; return sim.staff[1].state === 'work'; }, 60, ev);
+  sim.debugResolve(p.id);
+  tickUntil(sim, () => { sim.mood = 10; return sim.staff[1].state !== 'work'; }, 5, ev);
+  assert.deepEqual(clutches(ev), []);
+  tickUntil(sim, () => { sim.mood = 10; return sim.canAssign(1); }, 30, ev);
+  fixGeyser(sim, ev, 10);
+  assert.deepEqual(clutches(ev), [{ type: 'clutch', staffId: 1, level: 2 }]);
+});
+
+test('mood recovering after the roll still fires', () => {
+  const sim = clutchSim(0); const ev: SimEvent[] = [];
+  fixGeyser(sim, ev, () => (sim.staff[1].state === 'work' ? 40 : 10));
+  assert.equal(clutches(ev).length, 1);
 });
