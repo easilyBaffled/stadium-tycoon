@@ -142,6 +142,15 @@ export class GameAudio {
     this.cheer(t, 2.6, 0.5);
   }
 
+  /** Clutch level-up: a quicker, higher run than the touchdown, a held chord, and a bigger roar. */
+  clutch() {
+    if (!this.ctx) return;
+    const t = this.t;
+    ['C5', 'E5', 'G5', 'C6'].forEach((n, i) => this.brass(NOTE(n), t + i * 0.08, 0.09));
+    for (const n of ['C5', 'G5', 'C6']) this.brass(NOTE(n), t + 0.34, 0.9, 0.09);
+    this.cheer(t, 2.2, 0.55);
+  }
+
   fieldGoal() {
     if (!this.ctx) return;
     const t = this.t;

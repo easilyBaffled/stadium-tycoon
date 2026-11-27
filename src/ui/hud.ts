@@ -148,6 +148,11 @@ export class Hud {
     else this.queue.push({ text, color, dur });
   }
 
+  /** A big toast that can't wait its turn (CLUTCH!): it shows now; the one it cut in front of finishes after. */
+  cutIn(text: string, color: number, sub?: string, dur = TOAST_DUR) {
+    this.bigs.unshift({ text, sub, color, t: 0, dur });
+  }
+
   /** A fresh game: its number, and the money counter starts from zero instead of draining from the last total. */
   newGame(seed: number) {
     this.gameDay = seed;

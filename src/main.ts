@@ -132,6 +132,9 @@ let drag: DragState | null = null;
 let cut = 0;
 let shakeT = 0;
 let freezeT = 0;
+// Clutch slow-mo: real seconds left, and how slow it runs. Holds at `scale`, easing back to 1 over the last 0.4 s.
+const SLOWMO = { seconds: 1.2, scale: 0.3 };
+let slowT = 0;
 let night = 0; // 0 day .. 1 night, stepped
 let lightsStep = -1;
 let lightsTimer = 0;
@@ -250,7 +253,10 @@ function startGame() {
     sim.tick(TICK);
     for (const e of sim.drainEvents()) handle(e);
   }
-  if (SKIP) hud.clearToasts();
+  if (SKIP) {
+    hud.clearToasts();
+    slowT = 0;
+  }
 }
 
 // Back to the presets screen after a game. NEXT GAME DAY / TRY AGAIN rolls a new game; SAME GAME, NEW CREW keeps
@@ -262,6 +268,7 @@ function backToPresets(newSeed: boolean) {
   lightsStep = -1;
   applyLight(0);
   finalDelay = -1;
+  slowT = 0;
   vansT = -1;
   trucks.forEach((t, i) => t && t.position.set(-20 + i * 10, 0, 101));
   cancelDrag();
@@ -350,6 +357,18 @@ function handle(e: SimEvent) {
       }
       break;
     }
+    case 'clutch': {
+      const s = sim.staff[e.staffId];
+      staffViz.rebuild(e.staffId);
+      hud.cutIn('CLUTCH!', C.gold, `${nameOf(e.staffId)} HITS LEVEL ${e.level}`, 2.0); // shows during its own slow-mo
+      slowT = SLOWMO.seconds;
+      crowd.erupt('home');
+      fx.eruption('home');
+      fx.burst(s.x, 5, s.z, [C.gold, C.cream, C.gold], 28, 24);
+      shakeT = 0.18;
+      audio.clutch();
+      break;
+    }
     case 'quirk':
       hud.toast(`${nameOf(e.staffId)}: ${QUIRKS[e.quirk].name}`, C.away, false);
       break;
@@ -372,6 +391,7 @@ function handle(e: SimEvent) {
       break;
     }
     case 'relocated':
+      slowT = 0;
       screen = 'relocated';
       hud.city = RELOCATION_CITIES[seed % RELOCATION_CITIES.length];
       night = 1;
@@ -381,6 +401,7 @@ function handle(e: SimEvent) {
       audio.vans();
       break;
     case 'final':
+      slowT = 0;
       audio.finalHorn(e.stars);
       break;
   }
@@ -499,6 +520,10 @@ function frame(now: number) {
     freezeT -= rdt;
     dt = 0;
   }
+  if (slowT > 0) {
+    slowT = Math.max(0, slowT - rdt);
+    dt *= SLOWMO.scale + (1 - SLOWMO.scale) * (1 - Math.min(1, slowT / 0.4));
+  }
   animT += dt;
 
   if ((screen === 'play' || screen === 'final') && !landscape()) { // the rotate prompt pauses play
@@ -599,6 +624,7 @@ requestAnimationFrame(frame);
   get drag() { return drag; },
   get cut() { return cut; },
   get seed() { return seed; },
+  get slow() { return slowT; },
   get props() { return trucks.filter(Boolean).length; },
   get info() { return { calls: renderer.info.render.calls, tris: renderer.info.render.triangles }; },
   postScreens: () => postMarkers.screenPositions(camera, hud.w, hud.h),

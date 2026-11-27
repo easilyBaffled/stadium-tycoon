@@ -316,7 +316,7 @@ await until(() => window.__game && window.__game.screen === 'play', 15000);
 
 // ---- (h) a drag held through the final whistle is dropped at once: no ghost or cutaway over the FINAL card ----
 {
-  const at = await ffwd(155); // the final whistle is at 166 s
+  const at = await ffwd(140); // the final whistle is at 166 s: ~4 real s at speed 6 to arm the drag before it
   await spy();
   st = await state();
   const who = st.staff.find((s) => s.idle);
@@ -326,6 +326,7 @@ await until(() => window.__game && window.__game.screen === 'play', 15000);
   await slide(h, tok, up);
   await settle(up);
   const held = !!(await dragNow());
+  const heldAt = await G(() => `${window.__game.sim.time.toFixed(1)}s ${window.__game.sim.phase}`);
   const whistle = await until(() => ['final', 'relocated'].includes(window.__game.sim.phase) && { phase: window.__game.sim.phase, drag: !!window.__game.drag }, 20000);
   await until(() => window.__game.cut === 0, 4000);
   const cut = await G(() => window.__game.cut);
@@ -335,7 +336,7 @@ await until(() => window.__game && window.__game.screen === 'play', 15000);
   const c = await calls();
   const after = await G((id) => { const m = window.__game.sim.staff[id]; return `${m.state} ${m.postId}`; }, who.id);
   check('(h) the final whistle drops a held drag', held && !!whistle && !whistle.drag && cut === 0 && c.length === 0 && after === target,
-    `ffwd to ${at.time.toFixed(1)}s ${at.phase}; held=${held}; at ${whistle?.phase}: drag=${whistle?.drag}; cutaway=${cut}; commands after lifting=${c.length}; ${who.name} ${target} -> ${after}`);
+    `ffwd to ${at.time.toFixed(1)}s ${at.phase}; held=${held} (checked at ${heldAt}); at ${whistle?.phase}: drag=${whistle?.drag}; cutaway=${cut}; commands after lifting=${c.length}; ${who.name} ${target} -> ${after}`);
 }
 
 // ---- (i) SAME GAME, NEW CREW keeps the game day; NEXT GAME DAY rolls a new one ----
@@ -368,6 +369,35 @@ await until(() => window.__game && window.__game.screen === 'play', 15000);
     `on ${card}: buttons ${b1?.h}px + ${b2?.h}px, ${gap}px apart; same game -> presets seed ${seed} -> ${same?.seed} (GAME DAY #${same?.day}); ` +
     `replayed with ${crew} on seed ${replaySeed} (money counter at posting: $${money}); next game day -> seed ${next?.seed} (GAME DAY #${next?.day})`);
 }
-console.log('INFO pageerrors (both pages):', errs);
+await page.close();
+
+// ---- page 3: (j) a clutch level-up plays out: one level, slow-mo during it, normal speed after ----
+page = await browser.newPage();
+page.on('pageerror', (e) => errs.push(e.message));
+await page.setViewport(PORTRAIT);
+await page.goto('http://localhost:4173/?seed=7&preset=rookies&autostart&speed=3', { waitUntil: 'load' });
+await until(() => window.__game && window.__game.screen === 'play' && ['pregame', 'q1'].includes(window.__game.sim.phase), 15000);
+{
+  const errsBefore = errs.length;
+  // Test-only setup: bank a level for an idle staffer, force the roll, hold the crowd in the danger zone, and hand him a big geyser.
+  const setup = await G(() => {
+    const s = window.__game.sim;
+    const m = s.staff.find((x) => x.state === 'posted' && x.lv < 5);
+    const bath = s.facilities.find((f) => f.def.type === 'bath' && f.problemId == null);
+    if (!m || !bath) return null;
+    m.xp.plumbing += 30;
+    s.debugClutchRoll = 0;
+    Object.defineProperty(s, 'mood', { configurable: true, get: () => 10, set: () => {} });
+    const p = s.debugAddProblem('geyser', bath.def.id, 'big');
+    return { id: m.id, name: m.name, lv: m.lv, assigned: s.assign(m.id, p.id) };
+  });
+  const fired = setup && await until((id) => window.__game.sim.clutchHero === id && { lv: window.__game.sim.staff[id].lv, slow: window.__game.slow, banner: window.__game.hud.bigs[0]?.text }, 30000, setup.id);
+  if (SHOTS && fired) await page.screenshot({ path: '/tmp/shots/clutch.png' });
+  await G(() => { const s = window.__game.sim; delete s.mood; s.mood = 60; });
+  const calm = fired && await until(() => window.__game.slow === 0, 2000);
+  check('(j) a clutch level-up plays out', !!setup?.assigned && !!fired && fired.lv === setup.lv + 1 && fired.slow > 0 && fired.banner === 'CLUTCH!' && !!calm && errs.length === errsBefore,
+    `${setup?.name} Lv${setup?.lv} -> ${fired ? 'Lv' + fired.lv : 'no clutch'}; slow-mo at fire=${fired?.slow}; banner on screen=${fired?.banner}; back to normal speed=${!!calm}; pageerrors=${errs.length - errsBefore}`);
+}
+console.log('INFO pageerrors (all pages):', errs);
 console.log(`${results.filter(Boolean).length}/${results.length} checks passed`);
 await browser.close();
