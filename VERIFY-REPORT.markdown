@@ -48,3 +48,46 @@ The game reached FINAL: Possums 13, Moose 10, 3 stars, "A perfect game day".
 - The "STAFF" bench at the bottom shows the whole crew (one token per staffer, up to six) on the posting screen and mid-game alike. Mid-game, staff who are running to or fixing trouble stay on the bench but are dimmed (with a progress bar while fixing) and cannot be dragged; posted and moving staff stay bright and draggable.
 
 **VERDICT: PASS**
+
+## Clutch level-ups (2026-11-26)
+
+Branch `clutch-level-ups`. XP banks during a game; the only mid-game growth is the clutch level-up; the final card previews banked growth.
+
+**Unit tests:** 105/105 pass (`npm test`). Typecheck clean. Build OK.
+
+**Balance** (`node scripts/balance.ts`, seeds 1–8):
+
+```
+preset      strategy    reloc/8  meanMood  meanProbs  specialty/8  clutch/8
+rookies     nearest           0      89.8       39.0            5         0
+rookies     specialist        0      56.6       27.4            7         0
+rookies     lazy              8       0.0        3.0            0         0
+deepBench   nearest           0      77.9       50.5            8         0
+deepBench   specialist        0      34.1       28.3            8         1
+deepBench   lazy              8       0.0        3.0            0         0
+shinyPipes  nearest           0      87.3       21.6            0         0
+shinyPipes  specialist        0      59.9       16.9            5         0
+shinyPipes  lazy              8       0.0        3.3            0         0
+PASS 1 lazy relocates on every preset and seed before Q4
+PASS 2 rookies: nearest and specialist each finish without relocating on >=6/8
+PASS 3 some preset: strategies differ in mean mood by >=8
+PASS 4 shinyPipes/nearest averages >=6 problems per game
+PASS 5 rookies/nearest: a generalist banks a specialty on >=3/8 seeds
+PASS 6 clutch fires in <=1/3 of nearest+specialist games, only in games that dipped under 25
+```
+
+One clutch in 48 nearest/specialist bot games (deepBench/specialist, the only crew whose bots sink under 25 at times).
+
+**Play checks** (`node scripts/play.mjs --shots`): 11/11 PASS, no page errors.
+
+- PASS (h) the final whistle drops a held drag :: ffwd to 140.0s q4; held=true (checked at 152.6s q4); at final: drag=false; cutaway=0; commands after lifting=0; Pickles posted W101 -> posted W101
+- PASS (j) a clutch level-up plays out :: Big Sal Lv3 -> Lv4; slow-mo at fire=1.2; banner on screen=CLUTCH!; back to normal speed=true; pageerrors=0
+- PASS (k) final card fits a 6-person crew at 375x667 :: chips=6 (min h 35px), SAME GAME bottom=648 of 667
+
+(h) now fast-forwards to 140 s instead of 155 s: on this machine the 166 s whistle fired before the drag armed, and `main` failed the same way (a timing flake in the test, not the game).
+
+**Screenshots read:** clutch.png (CLUTCH! / BIG SAL HITS LEVEL 4, Sal at 4 pips, burst and crowd pop), final-crew-667.png (6 chips fit 375×667 with every badge state and the hero star), final-deepBench-667.png and final-shinyPipes-667.png (natural bot games), t10-final-buttons.png (812 tall).
+
+**Warnings:**
+- After one busy game nearly every deepBench staffer reads LEVEL UP + SPECIALTY: XP is still earned at the old mid-game pace. Raising XP costs is Phase 2 tuning (design doc: not in this change).
+- Slow-mo, sound and feel on a real phone are unverified.
