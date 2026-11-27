@@ -1,6 +1,7 @@
 import { Sim, TICK } from '../src/sim/sim.ts';
 import { botAct, type Strategy } from '../src/sim/bots.ts';
 import { PRESETS } from '../src/sim/presets.ts';
+import { specialtyReady } from '../src/sim/staff.ts';
 
 const STRATS: Strategy[] = ['nearest', 'specialist', 'lazy'];
 const SEEDS = [1, 2, 3, 4, 5, 6, 7, 8];
@@ -18,10 +19,11 @@ function run(presetId: string, strat: Strategy, seed: number): R {
     sim.tick(TICK);
     for (const e of sim.drainEvents()) {
       if (e.type === 'problem') probs++;
-      if (e.type === 'specialty' && generalists.has(e.staffId)) specialty = true; // a generalist earned one
       if (e.type === 'relocated') { relocated = true; relocTime = sim.time; }
     }
   }
+  // xp banks during a game: did a generalist bank enough for a specialty by the end?
+  specialty = sim.staff.some((m) => generalists.has(m.id) && specialtyReady(m) != null);
   return { relocated, relocTime, mood: sim.mood, probs, specialty };
 }
 
@@ -39,6 +41,6 @@ const checks: [string, boolean][] = [
   ['2 rookies: nearest and specialist each finish without relocating on >=6/8', (['nearest', 'specialist'] as const).every((s) => res[`rookies/${s}`].filter((r) => !r.relocated).length >= 6)],
   ['3 some preset: strategies differ in mean mood by >=8', PRESETS.some((p) => Math.abs(mean(res[`${p.id}/nearest`].map((r) => r.mood)) - mean(res[`${p.id}/specialist`].map((r) => r.mood))) >= 8)],
   ['4 shinyPipes/nearest averages >=6 problems per game', mean(res['shinyPipes/nearest'].map((r) => r.probs)) >= 6],
-  ['5 rookies/nearest: specialty forms on >=3/8 seeds', res['rookies/nearest'].filter((r) => r.specialty).length >= 3],
+  ['5 rookies/nearest: a generalist banks a specialty on >=3/8 seeds', res['rookies/nearest'].filter((r) => r.specialty).length >= 3],
 ];
 for (const [name, ok] of checks) console.log(`${ok ? 'PASS' : 'FAIL'} ${name}`);

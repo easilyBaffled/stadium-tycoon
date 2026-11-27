@@ -6,6 +6,7 @@ import { postById, nearestPost, standingSpot } from './posts.ts';
 import { presetById, type Preset } from './presets.ts';
 import { dist } from './layout.ts';
 import { FACILITY_KINDS } from './kinds.ts';
+import { level, specialtyReady } from './staff.ts';
 
 // Ticks until pred() holds, collecting every event on the way. Throws after maxS sim seconds.
 function tickUntil(sim: Sim, pred: () => boolean, maxS = 60, out: SimEvent[] = []): SimEvent[] {
@@ -93,7 +94,7 @@ test('after a job the staffer posts at the nearest post and never heads for STAF
   assert.ok(dist(dee.x, dee.z, p.x, p.z) < 3);
 });
 
-test('Dee resolving two big geysers emits one specialty event, plumbing', () => {
+test('Dee resolving two big geysers banks 6 plumbing xp and grows nothing mid-game', () => {
   const sim = new Sim(1, { pressure: 0 });
   sim.start();
   const ev: SimEvent[] = [];
@@ -102,9 +103,11 @@ test('Dee resolving two big geysers emits one specialty event, plumbing', () => 
     assert.equal(sim.assign(1, p.id), true);
     tickUntil(sim, () => fixedOf(ev, p.id), 60, ev);
   }
-  assert.deepEqual(ev.filter(e => e.type === 'specialty'), [{ type: 'specialty', staffId: 1, kind: 'plumbing' }]);
-  assert.deepEqual(ev.filter(e => e.type === 'levelup'), [{ type: 'levelup', staffId: 1, level: 2 }]);
+  assert.ok(ev.every(e => !['levelup', 'specialty'].includes(e.type)));
   assert.equal(sim.staff[1].xp.plumbing, 6);
+  assert.equal(level(sim.staff[1]), 1);
+  assert.deepEqual(sim.staff[1].specialties, []);
+  assert.equal(specialtyReady(sim.staff[1]), 'plumbing');
 });
 
 test('an assigned staffer cannot be assigned again until posted or moving', () => {

@@ -11,11 +11,11 @@ import { QUIRKS } from './sim/quirks.ts';
 import { buildStadium, groundMat } from './render/stadium.ts';
 import { Crowd } from './render/crowd.ts';
 import { FieldViz } from './render/field.ts';
-import { StaffViz, LOOK } from './render/staffViz.ts';
+import { StaffViz } from './render/staffViz.ts';
 import { Fx } from './render/fx.ts';
 import { PostMarkers, type PostScreen } from './render/posts.ts';
 import { toon, addOutline, outlineUniforms, rimUniform } from './render/toon.ts';
-import { Hud, SPEC_TITLE, type Screen, type Tag } from './ui/hud.ts';
+import { Hud, type Screen, type Tag } from './ui/hud.ts';
 import { retarget, startDrag, ownsPointer, type DragState, type DropScene } from './ui/drop.ts';
 import { GameAudio } from './audio/audio.ts';
 
@@ -350,17 +350,6 @@ function handle(e: SimEvent) {
       }
       break;
     }
-    case 'specialty': {
-      staffViz.rebuild(e.staffId);
-      const s = sim.staff[e.staffId];
-      fx.burst(s.x, 5, s.z, [LOOK[e.kind].color, C.gold, C.cream], 18, 18);
-      hud.toast(`${nameOf(e.staffId)} IS A ${SPEC_TITLE[e.kind]} NOW`, C.home, false);
-      break;
-    }
-    case 'levelup':
-      staffViz.rebuild(e.staffId);
-      hud.toast(`${nameOf(e.staffId)} HIT LEVEL ${e.level}`, C.good, false);
-      break;
     case 'quirk':
       hud.toast(`${nameOf(e.staffId)}: ${QUIRKS[e.quirk].name}`, C.away, false);
       break;

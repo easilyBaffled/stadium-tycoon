@@ -1,9 +1,9 @@
 // Game-day simulation. Plain TypeScript, no rendering, fixed tick. Testable headless.
 import { SECTIONS, FACILITIES, CANNON, dist, type FacilityType, type FacilityDef, type SectionDef } from './layout.ts';
 import { rollGameScript, QUARTER_LEN, PLAY_TIME, pts, type GameScript, type Team, type Drive } from './gameScript.ts';
-import { KIND_OF, FACILITY_KINDS, type ProblemKind, type Size, type XpKind } from './kinds.ts';
+import { KIND_OF, FACILITY_KINDS, type ProblemKind, type Size } from './kinds.ts';
 import { mulberry32, range, weighted, pick, type Rng } from './rng.ts';
-import { makeStaff, runSpeed, fixSeconds, awardXp, type StaffMember, type Growth } from './staff.ts';
+import { makeStaff, runSpeed, fixSeconds, bankXp, type StaffMember } from './staff.ts';
 import {
   hesitation, moodBonus, refixChance, addQuirk, earnOnFix, earnOnArrive, earnAtPhaseEnd, marathonerOf, type FixContext, type QuirkId,
 } from './quirks.ts';
@@ -79,8 +79,6 @@ export type SimEvent =
   | { type: 'assigned'; staffId: number; problemId: number; loud: boolean }
   | { type: 'arrived'; staffId: number }
   | { type: 'moved'; staffId: number; postId: string }
-  | { type: 'levelup'; staffId: number; level: number }
-  | { type: 'specialty'; staffId: number; kind: XpKind }
   | { type: 'quirk'; staffId: number; quirk: QuirkId }
   | { type: 'gaveup'; sectionId: number }
   | { type: 'relocated' }
@@ -610,7 +608,7 @@ export class Sim {
       s.workT = LINE_WORK_S;
       s.facilityId = f.def.id;
       f.boost = LINE_WORK_S;
-      this.growth(s, awardXp(s, 'service', 1));
+      bankXp(s, 'service', 1);
       this.resolve(p, s);
     }
   }
@@ -658,21 +656,13 @@ export class Sim {
     if (this.phase === 'half') s.game.halfFixes++;
     s.problemId = null;
     this.events.push({ type: 'fixed', id: p.id, kind: p.kind, size: p.size, staffId: s.id, x: p.x, z: p.z, specialist });
-    if (p.kind !== 'line') this.growth(s, awardXp(s, kind, p.size === 'small' ? 1 : 3)); // lines pay on arrival
+    if (p.kind !== 'line') bankXp(s, kind, p.size === 'small' ? 1 : 3); // lines pay on arrival; xp banks until between games
     this.quirk(s, earnOnFix(s, { kind, size: p.size, secondsSinceHomeTD: this.time - this.lastHomeTD }));
     // Speed Demon: sometimes the rush leaves a little mess behind, but never a second problem at one stand.
     const refix = this.debugRefixChance ?? refixChance(s.quirks);
     if (p.facilityId != null && p.kind !== 'line' && refix > 0 && this.r() < refix) {
       const f = this.facilities[p.facilityId];
       if (f.problemId == null) this.addProblem(p.kind, f, null, 'small');
-    }
-  }
-
-  private growth(s: StaffMember, gs: Growth[]) {
-    for (const g of gs) {
-      this.events.push(g.type === 'levelup'
-        ? { type: 'levelup', staffId: s.id, level: g.level }
-        : { type: 'specialty', staffId: s.id, kind: g.kind });
     }
   }
 
