@@ -4,7 +4,8 @@ import { C, hex, TEAM } from '../config.ts';
 import { drawIcon, type IconName } from './icons.ts';
 import { LINE_WORK_S, type Sim, type ProblemKind, REVENUE_TARGET } from '../sim/sim.ts';
 import { KIND_OF, type Size, type XpKind } from '../sim/kinds.ts';
-import { primarySpecialty, level, type StaffMember } from '../sim/staff.ts';
+import { primarySpecialty, level, levelProgress, type StaffMember } from '../sim/staff.ts';
+import { growthBadge } from './growth.ts';
 import { PRESETS } from '../sim/presets.ts';
 import { LOOK, type Spec } from '../render/staffViz.ts';
 import type { PostScreen } from '../render/posts.ts';
@@ -76,6 +77,7 @@ export class Hud {
   presetButtons: Rect[] = [];
   button: Rect | null = null; // PLAY BALL, NEXT GAME DAY, TRY AGAIN
   altButton: Rect | null = null; // SAME GAME, NEW CREW
+  crewChips: Rect[] = []; // final card: one chip per staffer (the play checks read these)
   muteRect: Rect = { x: 0, y: 0, w: 0, h: 0 };
   bench: Rect = { x: 0, y: 0, w: 0, h: 0 }; // the bench panel, its STAFF tab included
   topBottom = 0; // y where the HUD's top block ends
@@ -862,8 +864,22 @@ export class Hud {
     c.fillRect(0, 0, this.w, this.h);
     const cx = this.w / 2;
     const pw = Math.min(this.w - 32, 340);
-    const ph = 408;
-    const py = Math.max(this.topBottom + 10, this.h / 2 - ph / 2 - 20);
+    // The crew's banked growth sits between the star hint and the buttons, two chips a row. Chips shrink (not under
+    // 34 px) so the whole card, buttons included, stays on a short phone.
+    const rows = Math.ceil(sim.staff.length / 2);
+    const GAP = 5;
+    const ABOVE = 276; // card top to the first chip row
+    const BELOW = 147; // last chip row to the card bottom: both buttons and the margin
+    const crewH = (ch: number) => rows * (ch + GAP) - GAP;
+    let chipH = 42;
+    let ph = ABOVE + crewH(chipH) + BELOW;
+    let py = Math.max(this.topBottom + 10, this.h / 2 - ph / 2 - 20);
+    const room = this.h - this.safe.bottom - 4 - py - ABOVE - BELOW;
+    if (crewH(chipH) > room) {
+      chipH = Math.max(34, Math.floor((room + GAP) / rows) - GAP);
+      ph = ABOVE + crewH(chipH) + BELOW;
+      py = Math.max(this.topBottom + 10, this.h / 2 - ph / 2 - 20);
+    }
     this.panel(cx - pw / 2, py, pw, ph, C.cream, 14, 6, 3);
     this.panel(cx - 80, py - 20, 160, 40, C.home, 8, 4, 3);
     this.text('FINAL', cx, py + 1, 26, C.cream);
@@ -887,8 +903,53 @@ export class Hud {
     });
     const hint = sim.stars >= 3 ? 'A PERFECT GAME DAY' : sim.mood < 45 ? '2 STARS: FINISH WITH FAN MOOD 45+' : `3 STARS: MOOD 70+ AND $${(REVENUE_TARGET / 1000).toFixed(0)}K+`;
     this.text(hint, cx, py + 252, this.fit(hint, 15, pw - 24), C.away, 'center', 0);
-    this.button_('NEXT GAME DAY', cx, py + 300, pw - 60, C.good);
-    this.button_('SAME GAME, NEW CREW', cx, py + 366, pw - 60, C.home, 1);
+    const cw = (pw - 44 - 8) / 2;
+    this.crewChips = sim.staff.map((m, i) => {
+      const r = { x: cx - pw / 2 + 22 + (i % 2) * (cw + 8), y: py + ABOVE + Math.floor(i / 2) * (chipH + GAP), w: cw, h: chipH };
+      this.crewChip(m, r, sim.clutchHero === m.id);
+      return r;
+    });
+    const crewBottom = py + ABOVE + crewH(chipH);
+    this.button_('NEXT GAME DAY', cx, crewBottom + 43, pw - 60, C.good);
+    this.button_('SAME GAME, NEW CREW', cx, crewBottom + 109, pw - 60, C.home, 1);
+  }
+
+  // One staffer on the final card: name (a star for the clutch hero), applied level pips, a bar toward the next
+  // level, and what's banked for the break.
+  private crewChip(m: StaffMember, r: Rect, hero: boolean) {
+    const c = this.ctx;
+    const badge = growthBadge(m);
+    this.panel(r.x, r.y, r.w, r.h, badge ? C.seat : C.cream, 6, 2, 2);
+    const top = r.y + Math.min(12, r.h * 0.3);
+    let nx = r.x + 8;
+    if (hero) {
+      drawIcon(c, 'round-star', nx + 7, top, 16, hex(C.gold), INK, 2);
+      nx += 20;
+    }
+    const lv = level(m);
+    const pipsW = lv * 7;
+    this.text(this.shortLabel(m.name.toUpperCase(), r.x + r.w - 10 - pipsW - 4 - nx), nx, top + 1, 13, C.ink, 'left', 0);
+    for (let k = 0; k < lv; k++) {
+      c.beginPath();
+      c.arc(r.x + r.w - 10 - pipsW + 3.5 + k * 7, top, 2.6, 0, Math.PI * 2);
+      c.fillStyle = hex(C.gold);
+      c.fill();
+      c.lineWidth = 1.2;
+      c.strokeStyle = INK;
+      c.stroke();
+    }
+    const bx = r.x + 8;
+    const bw = r.w - 16;
+    const by = top + 7;
+    const p = levelProgress(m);
+    c.fillStyle = hex(C.concrete);
+    c.fillRect(bx, by, bw, 5);
+    c.fillStyle = hex(p >= 1 ? C.good : C.gold);
+    c.fillRect(bx, by, bw * p, 5);
+    c.lineWidth = 1.2;
+    c.strokeStyle = INK;
+    c.strokeRect(bx, by, bw, 5);
+    if (badge) this.text(badge, r.x + r.w / 2, r.y + r.h - 7, this.fit(badge, 11, r.w - 12), badge === 'SPECIALTY READY' ? C.home : C.away, 'center', 0);
   }
 
   private relocated(t: number) {

@@ -398,6 +398,31 @@ await until(() => window.__game && window.__game.screen === 'play' && ['pregame'
   check('(j) a clutch level-up plays out', !!setup?.assigned && !!fired && fired.lv === setup.lv + 1 && fired.slow > 0 && fired.banner === 'CLUTCH!' && !!calm && errs.length === errsBefore,
     `${setup?.name} Lv${setup?.lv} -> ${fired ? 'Lv' + fired.lv : 'no clutch'}; slow-mo at fire=${fired?.slow}; banner on screen=${fired?.banner}; back to normal speed=${!!calm}; pageerrors=${errs.length - errsBefore}`);
 }
+await page.close();
+
+// ---- page 4: (k) the final card fits a 6-person crew's growth on a short phone ----
+page = await browser.newPage();
+page.on('pageerror', (e) => errs.push(e.message));
+await page.setViewport({ ...PORTRAIT, height: 667 });
+await page.goto('http://localhost:4173/?seed=21&preset=deepBench&autostart&speed=6', { waitUntil: 'load' });
+await until(() => window.__game && window.__game.screen === 'play', 15000);
+{
+  await ffwd(150);
+  // Test-only: bank some growth and name a clutch hero, so the chips show every state.
+  await G(() => {
+    const s = window.__game.sim;
+    s.staff[0].xp.plumbing += 8; s.staff[1].xp.service += 3; s.staff[2].xp.taps += 6;
+    s.clutchHero = 3;
+  });
+  const fin = await until(() => window.__game.screen === 'final' && window.__game.hud.altButton && window.__game.hud.crewChips?.length > 0 &&
+    { alt: window.__game.hud.altButton, chips: window.__game.hud.crewChips, h: innerHeight }, 30000);
+  await sleep(600);
+  if (SHOTS) await page.screenshot({ path: '/tmp/shots/final-crew-667.png' });
+  const bottom = fin && fin.alt.y + fin.alt.h;
+  const inside = fin && fin.chips.every((c) => c.y >= 0 && c.y + c.h <= fin.h && c.h >= 34);
+  check('(k) final card fits a 6-person crew at 375x667', !!fin && fin.chips.length === 6 && inside && bottom <= fin.h - 8,
+    `chips=${fin?.chips.length} (min h ${fin ? Math.min(...fin.chips.map((c) => c.h)) : '-'}px), SAME GAME bottom=${bottom} of ${fin?.h}`);
+}
 console.log('INFO pageerrors (all pages):', errs);
 console.log(`${results.filter(Boolean).length}/${results.length} checks passed`);
 await browser.close();
