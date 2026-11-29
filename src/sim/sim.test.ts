@@ -592,3 +592,71 @@ test('mood recovering after the roll still fires', () => {
   fixGeyser(sim, ev, () => (sim.staff[1].state === 'work' ? 40 : 10));
   assert.equal(clutches(ev).length, 1);
 });
+
+// ---- carried crew, infra, mood and crowd ----
+test('a carried crew keeps its people, xp and quirks; per-game state resets', () => {
+  const a = new Sim(1, { pressure: 0 });
+  bankXp(a.staff[1], 'plumbing', 6);
+  a.staff[1].state = 'work';
+  a.staff[1].game.distance = 99;
+  const quirks = [...a.staff[1].quirks];
+  const b = new Sim(2, { crew: [a.staff[1], a.staff[0]], pressure: 0 });
+  assert.equal(b.staff[0], a.staff[1]);
+  assert.equal(b.staff[0].id, 0);
+  assert.equal(b.staff[1].id, 1);
+  assert.equal(b.staff[0].state, 'posted');
+  assert.equal(b.staff[0].game.distance, 0);
+  assert.equal(b.staff[0].xp.plumbing, 6);
+  assert.deepEqual(b.staff[0].quirks, quirks);
+});
+
+test('a carried infra is copied', () => {
+  const infra = presetById('rookies').infra;
+  const sim = new Sim(1, { infra, pressure: 0 });
+  const before = infra.wear[0];
+  sim.infra.wear[0] = 'failing';
+  assert.equal(infra.wear[0], before);
+  assert.notEqual(sim.infra, infra);
+});
+
+test('a carried mood is the starting mood', () => {
+  assert.equal(new Sim(1, { mood: 40 }).mood, 40);
+  assert.equal(new Sim(1).mood, 62);
+});
+
+test('crowd scales how often fans head to the stands', () => {
+  const total = (crowd: number) => {
+    let n = 0;
+    for (const seed of [1, 2, 3]) {
+      const sim = new Sim(seed, { pressure: 0, crowd });
+      sim.start();
+      for (let t = 0; t < 160; t += TICK) { sim.mood = 60; sim.tick(TICK); }
+      n += sim.served;
+    }
+    return n;
+  };
+  const base = total(1), packed = total(1.2);
+  assert.ok(packed >= 1.08 * base, `served ${packed} vs ${base}`);
+});
+
+test('bigSeen marks stands that had big trouble', () => {
+  const sim = new Sim(1, { pressure: 0 });
+  sim.start();
+  const [a, b, c] = baths(sim);
+  sim.debugAddProblem('geyser', a, 'big');
+  sim.debugAddProblem('geyser', b, 'small');
+  assert.equal(sim.facilities[b].bigSeen, false);
+  tickUntil(sim, () => { sim.mood = 60; return sim.facilities[b].bigSeen; }, ESCALATE_S + 5);
+  assert.equal(sim.facilities[a].bigSeen, true);
+  assert.equal(sim.facilities[c].bigSeen, false);
+});
+
+test('highlights record earned quirks and the clutch', () => {
+  const sim = clutchSim(0); const ev: SimEvent[] = [];
+  fixGeyser(sim, ev, 10);
+  assert.deepEqual(sim.highlights.filter(h => h.type === 'clutch'), [{ type: 'clutch', staffId: 1 }]);
+  const sim2 = new Sim(1, { pressure: 0 }); sim2.start();
+  const ev2: SimEvent[] = [];
+  for (let i = 0; i < 3; i++) fixGeyser(sim2, ev2, 60);
+  assert.ok(sim2.highlights.some(h => h.type === 'quirk' && h.staffId === 1 && h.quirk === 'waterproof'));
+});

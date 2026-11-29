@@ -3,7 +3,7 @@ import { SECTIONS, FACILITIES, CANNON, dist, type FacilityType, type FacilityDef
 import { rollGameScript, QUARTER_LEN, PLAY_TIME, pts, type GameScript, type Team, type Drive } from './gameScript.ts';
 import { KIND_OF, FACILITY_KINDS, type ProblemKind, type Size } from './kinds.ts';
 import { mulberry32, range, weighted, pick, type Rng } from './rng.ts';
-import { makeStaff, runSpeed, fixSeconds, bankXp, type StaffMember, type Level } from './staff.ts';
+import { makeStaff, resetForGame, runSpeed, fixSeconds, bankXp, type StaffMember, type Level } from './staff.ts';
 import { CLUTCH, canClutch, clutchOdds } from './clutch.ts';
 import {
   hesitation, moodBonus, refixChance, addQuirk, earnOnFix, earnOnArrive, earnAtPhaseEnd, marathonerOf, type FixContext, type QuirkId,
@@ -55,6 +55,7 @@ export interface Facility {
   boost: number;
   problemId: number | null;
   served: number;
+  bigSeen: boolean; // any problem here has been big this game (spawned big or escalated)
 }
 
 export interface Problem {
@@ -70,6 +71,8 @@ export interface Problem {
   staffId: number | null;
   progress: number; // 0..1 while a staffer works it
 }
+
+export type Highlight = { type: 'quirk'; staffId: number; quirk: QuirkId } | { type: 'clutch'; staffId: number };
 
 export type SimEvent =
   | { type: 'phase'; phase: Phase }
@@ -102,6 +105,7 @@ export class Sim {
   staff: StaffMember[] = [];
   infra: Infra;
   pressure: number;
+  crowd: number;
   events: SimEvent[] = [];
   stars = 0;
   served = 0;
@@ -114,6 +118,8 @@ export class Sim {
   private spot: number[] = []; // standing-spot index each staffer holds at its post
   /** The staffer whose clutch level-up fired this game; at most one per game. */
   clutchHero: number | null = null;
+  /** Earned quirks and the clutch this game, for the season's story lines. */
+  highlights: Highlight[] = [];
   /** Test-only: used instead of this.r() for the clutch roll when set. */
   debugClutchRoll?: number;
   // A clutch that won its roll and fires at half progress; only counts while that staffer is still on that problem.
@@ -121,7 +127,7 @@ export class Sim {
   /** Test-only: overrides refixChance(quirks) for the Speed Demon refix roll when set. */
   debugRefixChance?: number;
 
-  constructor(seed: number, opts: { preset?: Preset; pressure?: number } = {}) {
+  constructor(seed: number, opts: { preset?: Preset; crew?: StaffMember[]; infra?: Infra; mood?: number; pressure?: number; crowd?: number } = {}) {
     this.seed = seed;
     this.r = mulberry32(seed * 7919 + 13);
     this.script = rollGameScript(seed);
@@ -129,15 +135,19 @@ export class Sim {
       def, cap: def.rows * def.seatsPerRow, arrival: 0.12, fled: 0, leftEarly: 0, away: 0, acc: this.r(),
     }));
     this.facilities = FACILITIES.map((def) => ({
-      def, queue: [], serving: null, progress: 0, boost: 0, problemId: null, served: 0,
+      def, queue: [], serving: null, progress: 0, boost: 0, problemId: null, served: 0, bigSeen: false,
     }));
     // PRESETS are shared module state: copy what we take.
     const preset = opts.preset ?? presetById('rookies');
     this.pressure = opts.pressure ?? 1;
     this.cannonT = range(this.r, 40, 60);
-    this.infra = cloneInfra(preset.infra);
-    preset.crew.forEach((c, id) => {
-      const m = makeStaff(id, { ...c, xp: c.xp && { ...c.xp }, quirks: c.quirks && [...c.quirks] });
+    this.crowd = opts.crowd ?? 1;
+    this.mood = opts.mood ?? 62;
+    this.infra = cloneInfra(opts.infra ?? preset.infra);
+    const people = opts.crew
+      ? opts.crew.map((m, id) => { resetForGame(m, id); return m; })
+      : preset.crew.map((c, id) => makeStaff(id, { ...c, xp: c.xp && { ...c.xp }, quirks: c.quirks && [...c.quirks] }));
+    people.forEach((m) => {
       this.staff.push(m);
       this.claimSpot(m, postById(m.postId));
       m.x = m.tx;
@@ -399,7 +409,7 @@ export class Sim {
         s.leftEarly = Math.min(losing ? 0.6 : 0.35, s.leftEarly + (losing ? 0.012 : 0.006) * dt);
       }
       const frac = this.presentFans(s) / s.cap;
-      s.acc += 0.21 * mult * frac * dt * (0.85 + this.r() * 0.3);
+      s.acc += 0.21 * this.crowd * mult * frac * dt * (0.85 + this.r() * 0.3);
       while (s.acc >= 1) {
         s.acc -= 1;
         this.spawnParty(s);
@@ -486,7 +496,10 @@ export class Sim {
       x: f ? f.def.x : CANNON.x, z: f ? f.def.z : CANNON.z, age: 0, staffId: null, progress: 0,
     };
     this.problems.push(p);
-    if (f) f.problemId = p.id;
+    if (f) {
+      f.problemId = p.id;
+      if (size === 'big') f.bigSeen = true;
+    }
     this.events.push({ type: 'problem', id: p.id, kind });
     return p;
   }
@@ -543,6 +556,7 @@ export class Sim {
         if (p.escalateIn <= 0) {
           p.escalateIn = 0;
           p.size = 'big';
+          if (p.facilityId != null) this.facilities[p.facilityId].bigSeen = true;
           this.events.push({ type: 'escalated', id: p.id });
         }
       }
@@ -643,6 +657,7 @@ export class Sim {
       this.clutchHero = s.id;
       s.lv = (s.lv + 1) as Level; // one level, no specialty; the rest of this fix runs at the new speed
       this.events.push({ type: 'clutch', staffId: s.id, level: s.lv });
+      this.highlights.push({ type: 'clutch', staffId: s.id });
     }
     if (p.progress >= 1) {
       this.resolve(p, s);
@@ -692,7 +707,9 @@ export class Sim {
   }
 
   private quirk(s: StaffMember, q: QuirkId | null) {
-    if (q) this.events.push({ type: 'quirk', staffId: s.id, quirk: q });
+    if (!q) return;
+    this.events.push({ type: 'quirk', staffId: s.id, quirk: q });
+    this.highlights.push({ type: 'quirk', staffId: s.id, quirk: q });
   }
 
   drainEvents(): SimEvent[] {

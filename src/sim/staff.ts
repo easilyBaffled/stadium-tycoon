@@ -110,6 +110,17 @@ export function fixSeconds(m: StaffMember, kind: XpKind, size: Size, ctx: FixCon
   return BASE_FIX[size] * FIX_MULT[level(m) - 1] * (m.specialties.includes(kind) ? 0.5 : 1) * quirkFixMult(m.quirks, kind, ctx);
 }
 
+/** Readies a carried staffer for a new game: fresh per-game state, same person. */
+export function resetForGame(m: StaffMember, id: number): void {
+  m.id = id;
+  m.state = 'posted';
+  m.problemId = null;
+  m.facilityId = null;
+  m.workT = 0;
+  m.hesitate = 0;
+  m.game = { halfFixes: 0, distance: 0, closeQ4Posted: 0 };
+}
+
 export function makeStaff(id: number, seed: StaffSeed): StaffMember {
   const post = postById(seed.postId);
   const spot = standingSpot(post, 0);
