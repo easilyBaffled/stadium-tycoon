@@ -20,7 +20,7 @@ test('every preset has 1-6 crew on real posts, a short blurb, 12 wear entries', 
 test('rookies: one Lv3 plumbing specialist, three Lv1 generalists, one speedDemon', () => {
   const crew = crewOf('rookies');
   assert.equal(crew.length, 4);
-  const pros = crew.filter(m => level(m) === 3 && primarySpecialty(m) === 'plumbing');
+  const pros = crew.filter(m => level(m) === 3 && m.specialties.length === 1 && primarySpecialty(m) === 'plumbing');
   assert.equal(pros.length, 1);
   const gens = crew.filter(m => level(m) === 1 && primarySpecialty(m) === 'generic');
   assert.equal(gens.length, 3);
@@ -47,10 +47,12 @@ test('shinyPipes: all systems 3, all good, Bev Lv4 grills superstitious, Tiny Lv
   assert.ok(p.infra.wear.every(x => x === 'good'));
   const [bev, tiny] = crewOf('shinyPipes');
   assert.equal(level(bev), 4);
-  assert.equal(primarySpecialty(bev), 'grills');
+  assert.deepEqual(bev.specialties, ['grills']); // netting xp, but no netting specialty
+  assert.ok(bev.xp.netting > 0);
   assert.deepEqual(bev.quirks, ['superstitious']);
   assert.equal(bev.postId, 'NE');
   assert.equal(level(tiny), 2);
+  assert.equal(primarySpecialty(tiny), 'generic');
   assert.equal(tiny.postId, 'SW');
 });
 

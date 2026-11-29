@@ -7,15 +7,17 @@ import { postById, standingSpot } from './posts.ts';
 import { pick } from './rng.ts';
 import type { Rng } from './rng.ts';
 
-export const LEVEL_XP = [0, 4, 10, 18, 30];
+// Growth, tuned by scripts/season.ts: a busy game banks ~10 xp for a generalist (~28 for Big Sal), so a level takes about
+// a season (S1, S6), while a specialty (SPECIALTY_XP in one kind) usually forms by game 2 or 3 (S2, S3, balance check 5).
+export const LEVEL_XP = [0, 30, 75, 150, 250];
 export const FIX_MULT = [1.8, 1.4, 1.0, 0.8, 0.65];
 export const RUN_SPEED = [34, 40, 46, 51, 56];
-export const WAGE = [400, 600, 900, 1300, 1800];
+export const WAGE = [600, 900, 1350, 1950, 2700]; // per game; a crew's wages run 10-15% of a game's revenue
 export const SPECIALTY_XP = 6;
-export const SECOND_SPECIALTY = { level: 4, xp: 10 };
+export const SECOND_SPECIALTY = { level: 4, xp: 20 };
 export const BASE_FIX = { small: 2, big: 5 } as const;
 
-const XP_KINDS: XpKind[] = ['plumbing', 'grills', 'taps', 'netting', 'cannon', 'service'];
+export const XP_KINDS: XpKind[] = ['plumbing', 'grills', 'taps', 'netting', 'cannon', 'service'];
 
 export type Level = 1 | 2 | 3 | 4 | 5;
 

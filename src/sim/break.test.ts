@@ -9,7 +9,7 @@ import {
 import { makeStaff } from './staff.ts';
 
 const HIRE_QUIRKS = ['hums', 'loudmouth', 'superstitious', 'speedDemon'];
-function fresh(seed = 1, money = 40000): Break {
+function fresh(seed = 1, money = 10 * COST.upgrade[3]): Break { // default: enough for any three orders
   const s = newSeason(seed);
   s.game = 1;
   s.money = money;

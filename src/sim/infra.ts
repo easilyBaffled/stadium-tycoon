@@ -40,8 +40,8 @@ export function cloneInfra(i: Infra): Infra {
   return { systems: { ...i.systems }, wear: [...i.wear] };
 }
 
-/** Wear between games. Start value; the spec's 25 would wear about two thirds of stands (median ~30 served). */
-export const WEAR_RULE = { served: 40 };
+/** Wear between games. Tuned by scripts/season.ts (S8): big trouble already drops a median 5 stands in game 1, so only the busiest stands (45+) add to it. */
+export const WEAR_RULE = { served: 45 };
 
 const STAND_SYSTEM: Record<FacilityType, System | null> = { bath: 'plumbing', dogs: 'grills', beer: 'taps', merch: null };
 const WEAR_STEP: Record<Wear, Wear> = { good: 'worn', worn: 'failing', failing: 'failing' };

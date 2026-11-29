@@ -52,3 +52,4 @@ const checks: [string, boolean][] = [
   })()],
 ];
 for (const [name, ok] of checks) console.log(`${ok ? 'PASS' : 'FAIL'} ${name}`);
+if (checks.some(([, ok]) => !ok)) process.exitCode = 1;

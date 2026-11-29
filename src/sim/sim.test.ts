@@ -6,7 +6,7 @@ import { postById, nearestPost, standingSpot } from './posts.ts';
 import { presetById, type Preset } from './presets.ts';
 import { dist } from './layout.ts';
 import { FACILITY_KINDS } from './kinds.ts';
-import { level, specialtyReady, bankXp } from './staff.ts';
+import { level, specialtyReady, bankXp, totalXp, LEVEL_XP, SPECIALTY_XP } from './staff.ts';
 
 // Ticks until pred() holds, collecting every event on the way. Throws after maxS sim seconds.
 function tickUntil(sim: Sim, pred: () => boolean, maxS = 60, out: SimEvent[] = []): SimEvent[] {
@@ -94,17 +94,18 @@ test('after a job the staffer posts at the nearest post and never heads for STAF
   assert.ok(dist(dee.x, dee.z, p.x, p.z) < 3);
 });
 
-test('Dee resolving two big geysers banks 6 plumbing xp and grows nothing mid-game', () => {
+test('Dee banks 3 plumbing xp per big geyser up to a specialty and grows nothing mid-game', () => {
   const sim = new Sim(1, { pressure: 0 });
   sim.start();
   const ev: SimEvent[] = [];
-  for (let n = 0; n < 2; n++) {
+  let n = 0;
+  for (; sim.staff[1].xp.plumbing < SPECIALTY_XP; n++) {
     const p = sim.debugAddProblem('geyser', 3, 'big');
     assert.equal(sim.assign(1, p.id), true);
-    tickUntil(sim, () => fixedOf(ev, p.id), 60, ev);
+    tickUntil(sim, () => { sim.mood = 60; return fixedOf(ev, p.id); }, 60, ev);
   }
   assert.ok(ev.every(e => !['levelup', 'specialty'].includes(e.type)));
-  assert.equal(sim.staff[1].xp.plumbing, 6);
+  assert.equal(sim.staff[1].xp.plumbing, 3 * n);
   assert.equal(level(sim.staff[1]), 1);
   assert.deepEqual(sim.staff[1].specialties, []);
   assert.equal(specialtyReady(sim.staff[1]), 'plumbing');
@@ -153,7 +154,7 @@ test('the sim copies its preset: crew and infra are its own', () => {
   assert.equal(rookies.infra.wear[0], 'worn');
   assert.equal(rookies.infra.systems.plumbing, 1);
   assert.deepEqual(rookies.crew[0].quirks, ['hums']);
-  assert.deepEqual(rookies.crew[0].xp, { plumbing: 10 });
+  assert.deepEqual(rookies.crew[0].xp, { plumbing: LEVEL_XP[2] });
   assert.deepEqual(new Sim(1).staff[0].quirks, ['hums']);
   const deep = new Sim(2, { preset: presetById('deepBench'), pressure: 2 });
   assert.equal(deep.staff.length, 6);
@@ -504,7 +505,7 @@ function clutchSim(roll: number, banked = true): Sim {
   const sim = new Sim(1, { pressure: 0 });
   sim.start();
   sim.debugClutchRoll = roll;
-  if (banked) bankXp(sim.staff[1], 'plumbing', 6); // Dee: Lv2 banked, still Lv1
+  if (banked) bankXp(sim.staff[1], 'plumbing', Math.max(LEVEL_XP[1], SPECIALTY_XP)); // Dee: Lv2 and a specialty banked, still Lv1
   return sim;
 }
 // Assign Dee (or `who`) to a fresh geyser and tick until it's fixed, holding mood at `mood` (or per moodFn).
@@ -558,14 +559,14 @@ test('a missed roll means no clutch on that fix', () => {
 test('at most one clutch per game', () => {
   const sim = clutchSim(0); const ev: SimEvent[] = [];
   fixGeyser(sim, ev, 10);
-  bankXp(sim.staff[1], 'plumbing', 3); // 12 total: Lv3 banked, Lv2 applied
+  bankXp(sim.staff[1], 'plumbing', Math.max(0, LEVEL_XP[2] - totalXp(sim.staff[1]))); // Lv3 banked, Lv2 applied
   fixGeyser(sim, ev, 10);
   assert.equal(clutches(ev).length, 1); assert.equal(level(sim.staff[1]), 2);
 });
 
 test('two banked staffers at once: one clutch', () => {
   const sim = clutchSim(0); const ev: SimEvent[] = [];
-  bankXp(sim.staff[3], 'plumbing', 6);
+  bankXp(sim.staff[3], 'plumbing', LEVEL_XP[1]);
   const [a, b] = baths(sim);
   const pa = sim.debugAddProblem('geyser', a, 'big');
   const pb = sim.debugAddProblem('geyser', b, 'big');
