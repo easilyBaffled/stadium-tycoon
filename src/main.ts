@@ -23,7 +23,7 @@ import { Fx } from './render/fx.ts';
 import { PostMarkers, type PostScreen } from './render/posts.ts';
 import { toon, addOutline, outlineUniforms, rimUniform } from './render/toon.ts';
 import { Hud, TRAIN_KINDS, type BreakHit, type BreakPanel, type BreakView, type Screen, type Tag } from './ui/hud.ts';
-import { REFUSAL_WORD } from './ui/breakLayout.ts';
+import { REFUSAL_WORD, BREAK_EXT, fitStage } from './ui/breakLayout.ts';
 import { retarget, startDrag, ownsPointer, type DragState, type DropScene } from './ui/drop.ts';
 import { GameAudio } from './audio/audio.ts';
 
@@ -170,9 +170,8 @@ let switching = false; // a screen-changing tap is in flight
 
 // ---- layout ----
 // What the camera frames, in its view plane: the whole bowl with the scoreboard and the staff room on game day; on the
-// break's shorter stage, the bowl and the scoreboard (the staff room and the lot go under the bench).
+// break's shorter stage, BREAK_EXT (the HUD places the stands' badges from the same fit: breakLayout's standPoints).
 const GAME_EXT = { l: -59, r: 59, b: -79, t: 92 };
-const BREAK_EXT = { l: -57, r: 57, b: -71, t: 92 };
 let framed = '';
 function frameCamera() {
   const onBreak = screen === 'break';
@@ -183,10 +182,7 @@ function frameCamera() {
   // fit the stadium between the HUD's top block and the staff bench (on the break, its stage)
   const availTop = onBreak ? hud.breakFrame.stage.top : hud.topBottom + 2;
   const availBot = onBreak ? hud.breakFrame.stage.bottom : hud.benchTop + 6;
-  const ext = onBreak ? BREAK_EXT : GAME_EXT;
-  const ppw = Math.min(w / (ext.r - ext.l), (availBot - availTop) / (ext.t - ext.b));
-  const sy = (availTop + availBot) / 2;
-  const cyv = (ext.t + ext.b) / 2;
+  const { ppw, sy, cyv } = fitStage(w, availTop, availBot, onBreak ? BREAK_EXT : GAME_EXT);
   camera.left = -w / 2 / ppw;
   camera.right = w / 2 / ppw;
   camera.top = cyv + sy / ppw;
@@ -362,7 +358,7 @@ function leaveReport() {
     return;
   }
   brk = openBreak(season);
-  view = { brk, panel: 'none', staff: null, picking: false, sure: 0, stands: [] };
+  view = { brk, panel: 'none', staff: null, picking: false, sure: 0 };
   hud.brkView = view;
   resetStage();
   // the break's stage: the stands as the game left them, no trouble and no staff (the next game builds its own)
@@ -456,8 +452,10 @@ function breakTap(p: { x: number; y: number }) {
       act(hitKey(hit), () => show('staff', crew[hit.i]));
       return;
     case 'stand': {
-      const s = v.stands[hit.facility];
-      order({ kind: 'patch', facility: hit.facility }, hitKey(hit), { x: s.x, y: s.top - 24 });
+      // the word pops over the stand's badge, or over the stand itself (a good one, fanned out)
+      const t = hud.standHits.find((r) => r.facility === hit.facility);
+      const s = hud.breakStandPts[hit.facility];
+      order({ kind: 'patch', facility: hit.facility }, hitKey(hit), t ? { x: t.x + t.w / 2, y: t.y } : { x: s.x, y: s.top - 12 });
       return;
     }
   }
@@ -843,10 +841,7 @@ function frame(now: number) {
   });
   posts = postMarkers.screenPositions(camera, hud.w, hud.h);
   if (drag) retarget(drag, dropScene(), openProblem);
-  if (view) {
-    view.sure = Math.max(0, view.sure - rdt);
-    view.stands = FACILITIES.map((f) => ({ ...worldToScreen(f.x, 2, f.z), top: worldToScreen(f.x, 11, f.z).y }));
-  }
+  if (view) view.sure = Math.max(0, view.sure - rdt);
 
   audio.crowd(sim.excitement, sim.mood, screen === 'play', rdt);
   renderer.render(scene, camera);

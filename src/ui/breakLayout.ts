@@ -55,6 +55,106 @@ export function breakLayout(o: { w: number; h: number; safeTop: number; safeBott
   };
 }
 
+// ---- the stadium on the break's stage ----
+/** What the break camera frames, in its view plane: the bowl and the scoreboard (the staff room and the lot go under
+ * the bench). */
+export const BREAK_EXT = { l: -57, r: 57, b: -71, t: 92 };
+const PITCH = (55 * Math.PI) / 180; // the camera looks down the field at 55 degrees
+export interface Ext { l: number; r: number; b: number; t: number }
+export interface Fit { w: number; ppw: number; sy: number; cyv: number }
+
+/** How the orthographic camera fits `ext` between screen y `top` and `bottom` on a w-wide screen: pixels per world
+ * unit, the screen y it centres on, and the view-plane height that lands there. */
+export function fitStage(w: number, top: number, bottom: number, ext: Ext = BREAK_EXT): Fit {
+  return { w, ppw: Math.min(w / (ext.r - ext.l), (bottom - top) / (ext.t - ext.b)), sy: (top + bottom) / 2, cyv: (ext.t + ext.b) / 2 };
+}
+
+/** Where a world point (x across, y up, z toward the viewer) lands on screen under a fit. */
+export function toScreen(f: Fit, x: number, y: number, z: number) {
+  const v = y * Math.cos(PITCH) - z * Math.sin(PITCH);
+  return { x: f.w / 2 + x * f.ppw, y: f.sy + (f.cyv - v) * f.ppw };
+}
+
+export interface StandPoint { x: number; y: number; top: number }
+/** Each stand on the break's stage: its kiosk (counter height), and the y of the spot above it. */
+export function standPoints(w: number, stage: { top: number; bottom: number }): StandPoint[] {
+  const f = fitStage(w, stage.top, stage.bottom);
+  return FACILITIES.map((fc) => ({ ...toScreen(f, fc.x, 2, fc.z), top: toScreen(f, fc.x, 11, fc.z).y }));
+}
+
+// Where each stand's badge goes and what a tap on it hits: a 44x44 target per stand that needs work. On a tall stage
+// the badge sits at its stand (outside a side stand, above an end stand), and good stands get a target there too where
+// it fits (a tap says GOOD). When stands crowd (a short phone) the badges fan out into the side margins, a grid per
+// side in north-to-south order, each with a leader to its stand.
+export const TARGET = 44;
+const TARGET_GAP = 4;
+export interface Area { left: number; right: number; top: number; bottom: number }
+export interface StandTarget extends Box { facility: number; bx: number; by: number } // hit box, badge centre
+export interface StandLayout { targets: StandTarget[]; fanned: boolean }
+
+const overlap = (a: Box, b: Box) => a.x < b.x + b.w && b.x < a.x + a.w && a.y < b.y + b.h && b.y < a.y + a.h;
+const inArea = (a: Box, r: Area) => a.x >= r.left && a.x + a.w <= r.right && a.y >= r.top && a.y + a.h <= r.bottom;
+const outward = (i: number) => (FACILITIES[i].side === 'west' ? -1 : FACILITIES[i].side === 'east' ? 1 : 0);
+const target = (facility: number, bx: number, by: number): StandTarget => ({
+  facility, bx, by, x: bx - TARGET / 2, y: by - TARGET / 2, w: TARGET, h: TARGET,
+});
+
+export function standTargets(pts: StandPoint[], marked: boolean[], area: Area): StandLayout {
+  const clampX = (x: number) => Math.max(area.left + TARGET / 2, Math.min(area.right - TARGET / 2, x));
+  const clampY = (y: number) => Math.max(area.top + TARGET / 2, Math.min(area.bottom - TARGET / 2, y));
+  const at = pts.map((p, i) => (outward(i)
+    ? target(i, clampX(p.x + outward(i) * 22), clampY(p.y - 2))
+    : target(i, clampX(p.x), clampY(p.top - 12))));
+  // a target at its stand must stay on the stage and off every other stand, so a tap on a stand is never another's
+  const fits = (t: StandTarget) => inArea(t, area) && pts.every((p, j) => j === t.facility || !(p.x >= t.x && p.x <= t.x + t.w && p.y >= t.y && p.y <= t.y + t.h));
+  const need = at.filter((t) => marked[t.facility]);
+  if (need.every((t) => fits(t) && need.every((u) => u === t || !overlap(t, u)))) {
+    const targets = [...need];
+    for (const t of at) if (!marked[t.facility] && fits(t) && targets.every((u) => !overlap(t, u))) targets.push(t);
+    return { targets, fanned: false };
+  }
+  const cx = (area.left + area.right) / 2;
+  const step = TARGET + TARGET_GAP;
+  const rows = Math.max(1, Math.floor((area.bottom - area.top + TARGET_GAP) / step));
+  const targets: StandTarget[] = [];
+  for (const dir of [-1, 1]) {
+    // this side's stands that need work (an end stand goes to its own half), north first
+    const members = pts.map((_, i) => i)
+      .filter((i) => marked[i] && (outward(i) || Math.sign(pts[i].x - cx)) === dir)
+      .sort((a, b) => pts[a].y - pts[b].y);
+    if (!members.length) continue;
+    const sideXs = pts.flatMap((p, i) => (outward(i) === dir ? [p.x] : []));
+    const cols = Math.ceil(members.length / rows);
+    const blockW = cols * step - TARGET_GAP;
+    const blockH = Math.ceil(members.length / cols) * step - TARGET_GAP;
+    const meanY = members.reduce((a, i) => a + pts[i].y, 0) / members.length;
+    const top = Math.max(area.top, Math.min(area.bottom - blockH, meanY - blockH / 2));
+    // the inner column hugs the side stands; the block moves in over them only if the margin is too narrow
+    const inner = dir < 0
+      ? Math.max(Math.min(...sideXs) - 6, area.left + blockW)
+      : Math.min(Math.max(...sideXs) + 6, area.right - blockW);
+    members.forEach((i, k) => {
+      const r = Math.floor(k / cols), c = k % cols;
+      targets.push(target(i, inner + dir * (TARGET / 2 + c * step), top + TARGET / 2 + r * step));
+    });
+  }
+  return { targets, fanned: true };
+}
+
+/** The stand a tap at (x, y) is for: the target it lands in; or, with the badges fanned out, a good stand right under
+ * the finger (a tap there can only be refused: GOOD). */
+export function standAt(L: StandLayout, pts: StandPoint[], x: number, y: number): number | null {
+  const t = L.targets.find((b) => x >= b.x && x <= b.x + b.w && y >= b.y && y <= b.y + b.h);
+  if (t) return t.facility;
+  if (!L.fanned) return null;
+  let best: number | null = null;
+  pts.forEach((p, i) => {
+    const d = Math.hypot(p.x - x, p.y - y);
+    if (d <= 14 && !L.targets.some((u) => u.facility === i) && (best === null || d < Math.hypot(pts[best].x - x, pts[best].y - y))) best = i;
+  });
+  return best;
+}
+
 /** The one word shown on (or popped over) anything an order can't be placed on. */
 export const REFUSAL_WORD: Record<Refusal, string> = {
   slots: 'FULL', money: 'NO CASH', bench: 'BENCH FULL', maxed: 'MAXED', good: 'GOOD', dup: 'ORDERED', lastActive: 'NEEDED',

@@ -582,8 +582,8 @@ await page.goto('http://localhost:4173/?seed=5&speed=6', { waitUntil: 'load' });
   const settled = () => sleep(400); // the 160 ms squash, then a few frames
   // Every rect fully on screen (8 px clear of the bottom) and a real tap target.
   const onScreen = (rs, vh) => rs.length > 0 && rs.every((r) => r.x >= 0 && r.x + r.w <= 375 && r.y >= 0 && r.y + r.h <= vh - 8 && r.h >= 44 && r.w >= 44);
-  // Read the screen at both sizes: what's tappable fits, and (--shots) a screenshot.
-  async function bothSizes(name, rects) {
+  // Read the screen at both sizes: what's tappable fits (and passes `extra`, if given), and (--shots) a screenshot.
+  async function bothSizes(name, rects, extra) {
     const seen = [];
     let fit = true;
     for (const vp of [PORTRAIT, SHORT]) {
@@ -591,9 +591,10 @@ await page.goto('http://localhost:4173/?seed=5&speed=6', { waitUntil: 'load' });
       await sleep(400);
       const h = await hud();
       const rs = rects(h);
-      const f = onScreen(rs, h.vh);
+      const more = extra ? await extra(h) : { ok: true, note: '' };
+      const f = onScreen(rs, h.vh) && more.ok;
       fit = fit && f;
-      seen.push(`${vp.height}:${f ? 'fits' : 'CLIPPED'}`);
+      seen.push(`${vp.height}:${f ? 'fits' : 'CLIPPED'}${more.note}`);
       if (SHOTS) await page.screenshot({ path: `/tmp/shots/break-${name}-${vp.height}.png` });
     }
     await page.setViewport(PORTRAIT);
@@ -631,8 +632,18 @@ await page.goto('http://localhost:4173/?seed=5&speed=6', { waitUntil: 'load' });
     need(reportTrouble > 0 && brkTrouble === 0, `trouble effects: ${reportTrouble} behind the report, ${brkTrouble} at the break`);
     let h = await hud();
     const fresh = (await orders()).length === 0 && h.stands.length === 12 && h.tokens.length === 4 && await says('GAME 2 OF 3 NEXT', 'KICK OFF', 'HIRE', 'UPGRADES');
-    const main = await bothSizes('main', (x) => [...x.slots, ...x.tokens, x.button, byId(x.panel, 'hire'), byId(x.panel, 'upgrades')].filter(Boolean));
-    need(fresh && main.fit, `break opens empty: 3 slots, 12 stands, 4 tokens, HIRE/UPGRADES/KICK OFF; slots, bench and buttons ${main.seen}`);
+    // The stand targets: one for every stand that needs work, each 44x44 or bigger (onScreen), none overlapping another
+    // or the slots, tokens and buttons.
+    const overlap = (a, b) => a.x < b.x + b.w && b.x < a.x + a.w && a.y < b.y + b.h && b.y < a.y + a.h;
+    const standsFit = async (x) => {
+      const worn = await G(() => window.__game.season.infra.wear.flatMap((w, i) => (w === 'good' ? [] : [i])));
+      const ui = [...x.slots, ...x.tokens, x.button, ...x.panel];
+      const ok = worn.every((f) => x.stands.some((t) => t.facility === f)) &&
+        x.stands.every((a) => x.stands.every((b) => a === b || !overlap(a, b)) && ui.every((u) => !overlap(a, u)));
+      return { ok, note: ` (${x.stands.length} stand targets, min ${Math.min(...x.stands.map((t) => Math.min(t.w, t.h)))}px)` };
+    };
+    const main = await bothSizes('main', (x) => [...x.slots, ...x.tokens, x.button, byId(x.panel, 'hire'), byId(x.panel, 'upgrades'), ...x.stands].filter(Boolean), standsFit);
+    need(fresh && main.fit, `break opens empty: 3 slots, 12 stands, 4 tokens, HIRE/UPGRADES/KICK OFF; slots, bench, buttons and stand targets ${main.seen}`);
 
     // ---- the bank under zero: every order greyed NO CASH, a tap orders nothing ----
     await G(() => { window.__game.season.money = -500; });

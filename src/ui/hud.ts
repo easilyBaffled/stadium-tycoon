@@ -10,7 +10,9 @@ import { primarySpecialty, level, levelProgress, wage, XP_KINDS, SPECIALTY_XP, t
 import { growthBadge } from './growth.ts';
 import { finalLayout } from './finalLayout.ts';
 import { cardLayout } from './cardLayout.ts';
-import { breakLayout, slotLabel, REFUSAL_WORD, type BreakLayout } from './breakLayout.ts';
+import {
+  breakLayout, slotLabel, standPoints, standTargets, standAt, REFUSAL_WORD, type BreakLayout, type StandLayout, type StandPoint,
+} from './breakLayout.ts';
 import { SEASON, type Season, type GameReport, type Story } from '../sim/season.ts';
 import {
   available, canRelease, orderCost, orderIndex, projectedSystem, whyNot, type Break, type Order,
@@ -79,7 +81,7 @@ interface Wrapped {
   size: number;
 }
 
-// The break screen's view: which card is open, and where the stands are on screen. Main owns it; the HUD draws it.
+// The break screen's view: which card is open. Main owns it; the HUD draws it.
 export type BreakPanel = 'none' | 'hire' | 'upgrades' | 'staff';
 export interface BreakView {
   brk: Break;
@@ -87,7 +89,6 @@ export interface BreakView {
   staff: StaffMember | null; // the staff card's staffer
   picking: boolean; // the staff card shows TRAIN's kind picker
   sure: number; // seconds left to confirm RELEASE (0: not asked)
-  stands: { x: number; y: number; top: number }[]; // per facility: the kiosk on screen, and the spot above it
 }
 /** What a tap on the break screen landed on. Panel ids: hire, upgrades, close, train, release, kind:<xp>, cand:<i>, sys:<system>. */
 export type BreakHit =
@@ -96,7 +97,7 @@ export type BreakHit =
   | { kind: 'token'; i: number }
   | { kind: 'stand'; facility: number }
   | { kind: 'panel'; id: string };
-// What the play checks read: each stand's hit box (wear as it stands, the word if an order is refused, a pending
+// What the play checks read: each stand's target (wear as it stands, the word if an order is refused, a pending
 // patch), and each of the open panel's targets.
 export interface StandHit extends Rect { facility: number; wear: string; off: string | null; ordered: boolean }
 export interface PanelHit extends Rect { id: string; off: string | null; ordered: boolean }
@@ -147,6 +148,8 @@ export class Hud {
   // The break screen (season mode): its view, its frame, and what it drew this frame for taps and the play checks.
   brkView: BreakView | null = null;
   breakFrame!: BreakLayout;
+  breakStandPts: StandPoint[] = []; // each stand on the break's stage (the camera frames it from the same numbers)
+  private standLayout: StandLayout = { targets: [], fanned: false };
   slotRects: Rect[] = [];
   standHits: StandHit[] = [];
   benchTokens: Rect[] = [];
@@ -211,6 +214,7 @@ export class Hud {
     this.tokenCount = -1;
     this.topBottom = this.safe.top + 8 + 62 + 10 + 34;
     this.breakFrame = breakLayout({ w: this.w, h: this.h, safeTop: this.safe.top, safeBottom: this.safe.bottom });
+    this.breakStandPts = standPoints(this.w, this.breakFrame.stage);
   }
 
   // As many tokens as there are staff (1–6), centred; fewer staff get wider spacing so names fit.
@@ -289,13 +293,8 @@ export class Hud {
     const t = this.benchTokens.findIndex((r) => x >= r.x - 4 && x <= r.x + r.w + 4 && y >= r.y - 8 && y <= r.y + r.h + 40);
     if (t >= 0) return { kind: 'token', i: t };
     if (this.brkView?.panel !== 'none') return null;
-    let best: StandHit | null = null;
-    for (const h of this.standHits) {
-      if (!inRect(h, x, y)) continue;
-      const d = (q: StandHit) => Math.hypot(q.x + q.w / 2 - x, q.y + q.h / 2 - y);
-      if (!best || d(h) < d(best)) best = h;
-    }
-    return best ? { kind: 'stand', facility: best.facility } : null;
+    const f = standAt(this.standLayout, this.breakStandPts, x, y);
+    return f == null ? null : { kind: 'stand', facility: f };
   }
 
   hitToken(x: number, y: number): number | null {
@@ -1258,59 +1257,79 @@ export class Hud {
     return r ? REFUSAL_WORD[r] : null;
   }
 
-  // Badges on the stands: gold (worn) or red (failing) with a wrench, grey when a patch can't be ordered, green with a
-  // check once one is. Good stands get none. A side stand's badge sits outside it, an end stand's above it, so they
-  // stay apart on a short screen. Each stand's hit box is as big as 64x56 allows without reaching a neighbour.
+  // Badges on the stands that need work: gold (worn) or red (failing) with a wrench, grey when a patch can't be ordered,
+  // green with a check once one is. Each badge is a 44x44 target (breakLayout's standTargets): at its stand on a tall
+  // stage, fanned out to the side margins with a leader to its stand when the stands crowd. Good stands get no badge.
   private breakStands(v: BreakView, t: number) {
     const b = v.brk;
-    const pts = v.stands;
-    pts.forEach((p, i) => {
-      let hw = 32, hh = 28;
-      for (let j = 0; j < pts.length; j++) {
-        if (j === i) continue;
-        const dx = Math.abs(pts[j].x - p.x), dy = Math.abs(pts[j].y - p.y);
-        if (dx >= 2 * hw || dy >= 2 * hh) continue;
-        if (dx / hw > dy / hh) hw = Math.max(12, dx / 2 - 1);
-        else hh = Math.max(12, dy / 2 - 1);
+    const L = this.breakFrame;
+    const pts = this.breakStandPts;
+    const marked = b.season.infra.wear.map((w) => w !== 'good');
+    this.standLayout = standTargets(pts, marked, { left: 8, right: this.w - 8, top: L.stage.top, bottom: L.stage.bottom });
+    const { targets, fanned } = this.standLayout;
+    const c = this.ctx;
+    const s0 = fanned ? 34 : Math.max(20, Math.min(30, (pts[0].y - pts[0].top) * 2));
+    if (fanned) { // leaders first, under every badge
+      for (const tg of targets) {
+        const p = pts[tg.facility];
+        c.lineCap = 'round';
+        c.beginPath();
+        c.moveTo(tg.bx, tg.by);
+        c.lineTo(p.x, p.y);
+        c.strokeStyle = INK;
+        c.lineWidth = 5;
+        c.stroke();
+        c.strokeStyle = hex(C.cream);
+        c.lineWidth = 2;
+        c.stroke();
+        c.beginPath();
+        c.arc(p.x, p.y, 3.5, 0, Math.PI * 2);
+        c.fillStyle = hex(C.cream);
+        c.fill();
+        c.lineWidth = 2;
+        c.strokeStyle = INK;
+        c.stroke();
+        c.lineCap = 'butt';
       }
+    }
+    for (const tg of targets) {
+      const i = tg.facility;
       const o: Order = { kind: 'patch', facility: i };
       const wear = b.season.infra.wear[i];
       const ordered = orderIndex(b, o) >= 0;
       const off = this.offWord(b, o);
-      const s0 = Math.max(20, Math.min(30, (p.y - p.top) * 2));
-      const side = FACILITIES[i].side;
-      const out = side === 'west' ? -1 : side === 'east' ? 1 : 0; // outward on screen
-      const hx = p.x + (out * (s0 / 2 + 9)) / 2; // a side stand's box reaches out over its badge
-      this.standHits.push({ x: hx - hw, y: p.y - hh, w: hw * 2, h: hh * 2, facility: i, wear, off, ordered });
-      if (wear === 'good' && !ordered) return;
+      this.standHits.push({ x: tg.x, y: tg.y, w: tg.w, h: tg.h, facility: i, wear, off, ordered });
+      if (!marked[i]) continue; // a good stand's target (room to spare): no badge, a tap says GOOD
       const k = this.pressedK(`stand:${i}`);
       const failing = wear === 'failing' && !ordered && !off;
       const s = s0 * (1 - k * 0.15) * (failing ? 1 + 0.08 * Math.sin(t * 7 + i) : 1);
       const fill = ordered ? C.good : off ? C.concrete : failing ? C.bad : C.gold;
-      const x = out ? p.x + out * (s0 / 2 + 9) : p.x;
-      const y = (out ? p.y - 2 : p.top - s0 / 2) + k * 3;
-      const c = this.ctx;
-      c.beginPath();
-      if (out) { // a pointer from the badge's inner edge to the stand
-        c.moveTo(x - out * (s / 2 - 2), y - 6);
-        c.lineTo(x - out * (s / 2 - 2), y + 6);
-        c.lineTo(x - out * (s / 2 + 7), y);
-      } else {
-        c.moveTo(x - 6, y + s / 2 - 2);
-        c.lineTo(x + 6, y + s / 2 - 2);
-        c.lineTo(x, y + s / 2 + 8);
+      const x = tg.bx, y = tg.by + k * 3;
+      if (!fanned) { // a pointer from the badge to its stand: sideways from a side stand's, down from an end stand's
+        const p = pts[i];
+        const out = Math.sign(x - p.x) * (Math.abs(x - p.x) > s / 2 ? 1 : 0);
+        c.beginPath();
+        if (out) {
+          c.moveTo(x - out * (s / 2 - 2), y - 6);
+          c.lineTo(x - out * (s / 2 - 2), y + 6);
+          c.lineTo(x - out * (s / 2 + 7), y);
+        } else {
+          c.moveTo(x - 6, y + s / 2 - 2);
+          c.lineTo(x + 6, y + s / 2 - 2);
+          c.lineTo(x, y + s / 2 + 8);
+        }
+        c.closePath();
+        c.fillStyle = hex(fill);
+        c.fill();
+        c.lineWidth = 2.5;
+        c.strokeStyle = INK;
+        c.stroke();
       }
-      c.closePath();
-      c.fillStyle = hex(fill);
-      c.fill();
-      c.lineWidth = 2.5;
-      c.strokeStyle = INK;
-      c.stroke();
       this.panel(x - s / 2, y - s / 2, s, s, fill, 6, 3, 2.5);
       if (ordered) this.checkMark(x, y, s * 0.62);
       else if (failing) drawIcon(c, 'monkey-wrench', x, y, s * 0.7, hex(C.cream), INK, 1.5);
       else drawIcon(c, 'monkey-wrench', x, y, s * 0.7, INK);
-    });
+    }
   }
 
   // A check: cream with an ink outline.
