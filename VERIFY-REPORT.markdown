@@ -91,3 +91,5 @@ One clutch in 48 nearest/specialist bot games (deepBench/specialist, the only cr
 **Warnings:**
 - After one busy game nearly every deepBench staffer reads LEVEL UP + SPECIALTY: XP is still earned at the old mid-game pace. Raising XP costs is Phase 2 tuning (design doc: not in this change).
 - Slow-mo, sound and feel on a real phone are unverified.
+
+**Final review fix:** a fresh reviewer found the final card pushed its buttons off phone-browser-height screens (SAME GAME bottom at 645 on a 548-tall viewport). Fixed with `src/ui/finalLayout.ts`: the card drops its stat lines, then the crew chips, before the buttons can leave the screen. Play check (k) now measures 667/600/548/530 (6 chips at 667–548, buttons on screen at all four); 11/11 PASS; unit tests 112/112.
