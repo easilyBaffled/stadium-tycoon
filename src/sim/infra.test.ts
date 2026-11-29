@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { troubleRate, bigChance, systemOf, cloneInfra, type Infra, type Wear } from './infra.ts';
+import { troubleRate, bigChance, systemOf, cloneInfra, wearAfterGame, WEAR_RULE, type Infra, type Wear } from './infra.ts';
 
 const mk = (wear: Wear, plumbing: 1 | 2 | 3 = 1): Infra => ({
   systems: { plumbing, grills: 1, taps: 1, netting: 1 },
@@ -29,4 +29,22 @@ test('cloneInfra is deep', () => {
   const a = mk('good'); const b = cloneInfra(a);
   b.wear[0] = 'failing'; b.systems.taps = 3;
   assert.equal(a.wear[0], 'good'); assert.equal(a.systems.taps, 1);
+});
+
+const stand = (type: 'bath' | 'merch', served: number, bigSeen: boolean) => ({ type, served, bigSeen });
+const wearOf = (infra: Infra, st: ReturnType<typeof stand>): Wear => wearAfterGame(infra, [st, ...Array(11).fill(stand('merch', 0, false))])[0];
+
+test('wear between games: busy or big drops a step', () => {
+  assert.equal(wearOf(mk('good'), stand('bath', WEAR_RULE.served, false)), 'worn');
+  assert.equal(wearOf(mk('worn'), stand('bath', 0, true)), 'failing');
+  assert.equal(wearOf(mk('worn'), stand('bath', WEAR_RULE.served - 1, false)), 'worn');
+  assert.equal(wearOf(mk('failing'), stand('bath', 99, true)), 'failing');
+});
+test('a Lv3 system needs both', () => {
+  assert.equal(wearOf(mk('good', 3), stand('bath', WEAR_RULE.served, false)), 'good');
+  assert.equal(wearOf(mk('good', 3), stand('bath', 0, true)), 'good');
+  assert.equal(wearOf(mk('good', 3), stand('bath', WEAR_RULE.served, true)), 'worn');
+});
+test('merch never wears', () => {
+  assert.equal(wearOf(mk('good'), stand('merch', 99, true)), 'good');
 });

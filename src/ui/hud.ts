@@ -3,7 +3,9 @@
 import { C, hex, TEAM } from '../config.ts';
 import { drawIcon, type IconName } from './icons.ts';
 import { LINE_WORK_S, type Sim, type ProblemKind, REVENUE_TARGET } from '../sim/sim.ts';
-import { KIND_OF, type Size, type XpKind } from '../sim/kinds.ts';
+import { KIND_OF, SPEC_TITLE, type Size, type XpKind } from '../sim/kinds.ts';
+
+export { SPEC_TITLE };
 import { primarySpecialty, level, levelProgress, type StaffMember } from '../sim/staff.ts';
 import { growthBadge } from './growth.ts';
 import { finalLayout } from './finalLayout.ts';
@@ -21,9 +23,6 @@ const ARROW_W = 1.0; // width of the drawn arrow (Lilita One has no → glyph), 
 
 export const PROBLEM_ICON: Record<ProblemKind, IconName> = {
   geyser: 'water-splash', foam: 'beer-stein', fire: 'flame', gulls: 'seagull', cannon: 'cannon', line: 'stopwatch',
-};
-export const SPEC_TITLE: Record<XpKind, string> = {
-  plumbing: 'PLUMBER', grills: 'GRILL BOSS', taps: 'TAP WIZARD', netting: 'BIRD COP', cannon: 'CANNONEER', service: 'REGISTER ACE',
 };
 // Light token colors take an ink icon; darker ones a cream icon with an ink outline.
 const INK_ICON: ReadonlySet<Spec> = new Set<Spec>(['grills', 'taps', 'service', 'generic']);

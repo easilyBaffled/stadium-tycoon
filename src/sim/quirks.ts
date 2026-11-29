@@ -105,3 +105,14 @@ export function marathonerOf(crew: StaffMember[]): number | null {
   }
   return best ? best.id : null;
 }
+
+/** Story headline for an earned quirk; `{N}` is the staffer's upper-cased name. */
+export const QUIRK_HEADLINE: Partial<Record<QuirkId, string>> = {
+  halftimeHero: '{N} OWNED HALFTIME',
+  waterproof: '{N} GOT SOAKED ONE TOO MANY TIMES',
+  fanFavorite: "THE CROWD CHANTED {N}'S NAME",
+  marathoner: '{N} RAN THE MOST CONCOURSE',
+  afraidOfBirds: '{N} GOT DIVE-BOMBED',
+  birdWhisperer: '{N} MADE PEACE WITH THE GULLS',
+  gluedToGame: '{N} WATCHED THE GAME INSTEAD',
+};

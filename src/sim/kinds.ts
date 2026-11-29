@@ -23,3 +23,7 @@ export const TITLE: Record<ProblemKind, { small: string; big: string }> = {
   cannon: { small: 'CANNON SPUTTER', big: 'HOT DOG CANNON JAMMED' },
   line: { small: 'LINE OUT THE DOOR', big: 'LINE OUT THE DOOR' },
 };
+
+export const SPEC_TITLE: Record<XpKind, string> = {
+  plumbing: 'PLUMBER', grills: 'GRILL BOSS', taps: 'TAP WIZARD', netting: 'BIRD COP', cannon: 'CANNONEER', service: 'REGISTER ACE',
+};

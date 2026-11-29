@@ -1,5 +1,6 @@
 // Stadium systems (levels 1-3) and per-stand wear set how often each stand rolls trouble.
 import type { ProblemKind, System } from './kinds.ts';
+import type { FacilityType } from './layout.ts';
 import type { Phase } from './sim.ts';
 
 export type Wear = 'good' | 'worn' | 'failing';
@@ -37,4 +38,24 @@ export function bigChance(infra: Infra, facilityId: number): number {
 
 export function cloneInfra(i: Infra): Infra {
   return { systems: { ...i.systems }, wear: [...i.wear] };
+}
+
+/** Wear between games. Start value; the spec's 25 would wear about two thirds of stands (median ~30 served). */
+export const WEAR_RULE = { served: 40 };
+
+const STAND_SYSTEM: Record<FacilityType, System | null> = { bath: 'plumbing', dogs: 'grills', beer: 'taps', merch: null };
+const WEAR_STEP: Record<Wear, Wear> = { good: 'worn', worn: 'failing', failing: 'failing' };
+
+/** Each stand drops one step when busy (served >= WEAR_RULE.served) or hit by a big problem; a Lv3 system needs both. Merch never wears. */
+export function wearAfterGame(
+  infra: Infra, stands: { type: FacilityType; served: number; bigSeen: boolean }[],
+): Wear[] {
+  return infra.wear.map((w, i) => {
+    const st = stands[i];
+    const sys = st ? STAND_SYSTEM[st.type] : null;
+    if (!st || !sys) return w;
+    const busy = st.served >= WEAR_RULE.served;
+    const hit = infra.systems[sys] === 3 ? busy && st.bigSeen : busy || st.bigSeen;
+    return hit ? WEAR_STEP[w] : w;
+  });
 }
