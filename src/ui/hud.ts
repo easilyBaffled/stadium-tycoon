@@ -6,6 +6,7 @@ import { LINE_WORK_S, type Sim, type ProblemKind, REVENUE_TARGET } from '../sim/
 import { KIND_OF, type Size, type XpKind } from '../sim/kinds.ts';
 import { primarySpecialty, level, levelProgress, type StaffMember } from '../sim/staff.ts';
 import { growthBadge } from './growth.ts';
+import { finalLayout } from './finalLayout.ts';
 import { PRESETS } from '../sim/presets.ts';
 import { LOOK, type Spec } from '../render/staffViz.ts';
 import type { PostScreen } from '../render/posts.ts';
@@ -864,22 +865,10 @@ export class Hud {
     c.fillRect(0, 0, this.w, this.h);
     const cx = this.w / 2;
     const pw = Math.min(this.w - 32, 340);
-    // The crew's banked growth sits between the star hint and the buttons, two chips a row. Chips shrink (not under
-    // 34 px) so the whole card, buttons included, stays on a short phone.
-    const rows = Math.ceil(sim.staff.length / 2);
-    const GAP = 5;
-    const ABOVE = 276; // card top to the first chip row
-    const BELOW = 147; // last chip row to the card bottom: both buttons and the margin
-    const crewH = (ch: number) => rows * (ch + GAP) - GAP;
-    let chipH = 42;
-    let ph = ABOVE + crewH(chipH) + BELOW;
-    let py = Math.max(this.topBottom + 10, this.h / 2 - ph / 2 - 20);
-    const room = this.h - this.safe.bottom - 4 - py - ABOVE - BELOW;
-    if (crewH(chipH) > room) {
-      chipH = Math.max(34, Math.floor((room + GAP) / rows) - GAP);
-      ph = ABOVE + crewH(chipH) + BELOW;
-      py = Math.max(this.topBottom + 10, this.h / 2 - ph / 2 - 20);
-    }
+    // The crew's banked growth sits between the star hint and the buttons, two chips a row. On short screens the
+    // card drops its stat lines, then the crew; the buttons always fit (finalLayout).
+    const L = finalLayout({ h: this.h, topBottom: this.topBottom, safeBottom: this.safe.bottom, staff: sim.staff.length });
+    const { py, ph } = L;
     this.panel(cx - pw / 2, py, pw, ph, C.cream, 14, 6, 3);
     this.panel(cx - 80, py - 20, 160, 40, C.home, 8, 4, 3);
     this.text('FINAL', cx, py + 1, 26, C.cream);
@@ -896,22 +885,23 @@ export class Hud {
       ['GATE + CONCESSIONS', '$' + sim.revenue.toLocaleString('en-US')],
       ['TROUBLE HANDLED', String(sim.fixedCount)],
     ];
-    lines.forEach(([a, b], i) => {
-      const y = py + 156 + i * 30;
-      this.text(a, cx - pw / 2 + 22, y, 16, C.ink, 'left', 0);
-      this.text(b, cx + pw / 2 - 22, y, 18, C.home, 'right', 0);
-    });
-    const hint = sim.stars >= 3 ? 'A PERFECT GAME DAY' : sim.mood < 45 ? '2 STARS: FINISH WITH FAN MOOD 45+' : `3 STARS: MOOD 70+ AND $${(REVENUE_TARGET / 1000).toFixed(0)}K+`;
-    this.text(hint, cx, py + 252, this.fit(hint, 15, pw - 24), C.away, 'center', 0);
+    if (L.tier !== 'compact') {
+      lines.forEach(([a, b], i) => {
+        const y = py + 156 + i * 30;
+        this.text(a, cx - pw / 2 + 22, y, 16, C.ink, 'left', 0);
+        this.text(b, cx + pw / 2 - 22, y, 18, C.home, 'right', 0);
+      });
+      const hint = sim.stars >= 3 ? 'A PERFECT GAME DAY' : sim.mood < 45 ? '2 STARS: FINISH WITH FAN MOOD 45+' : `3 STARS: MOOD 70+ AND $${(REVENUE_TARGET / 1000).toFixed(0)}K+`;
+      this.text(hint, cx, py + 252, this.fit(hint, 15, pw - 24), C.away, 'center', 0);
+    }
     const cw = (pw - 44 - 8) / 2;
-    this.crewChips = sim.staff.map((m, i) => {
-      const r = { x: cx - pw / 2 + 22 + (i % 2) * (cw + 8), y: py + ABOVE + Math.floor(i / 2) * (chipH + GAP), w: cw, h: chipH };
+    this.crewChips = L.tier === 'bare' ? [] : sim.staff.map((m, i) => {
+      const r = { x: cx - pw / 2 + 22 + (i % 2) * (cw + 8), y: L.crewTop + Math.floor(i / 2) * (L.chipH + 5), w: cw, h: L.chipH };
       this.crewChip(m, r, sim.clutchHero === m.id);
       return r;
     });
-    const crewBottom = py + ABOVE + crewH(chipH);
-    this.button_('NEXT GAME DAY', cx, crewBottom + 43, pw - 60, C.good);
-    this.button_('SAME GAME, NEW CREW', cx, crewBottom + 109, pw - 60, C.home, 1);
+    this.button_('NEXT GAME DAY', cx, L.buttonY, pw - 60, C.good);
+    this.button_('SAME GAME, NEW CREW', cx, L.altY, pw - 60, C.home, 1);
   }
 
   // One staffer on the final card: name (a star for the clutch hero), applied level pips, a bar toward the next

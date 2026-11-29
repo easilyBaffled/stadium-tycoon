@@ -400,7 +400,7 @@ await until(() => window.__game && window.__game.screen === 'play' && ['pregame'
 }
 await page.close();
 
-// ---- page 4: (k) the final card fits a 6-person crew's growth on a short phone ----
+// ---- page 4: (k) the final card keeps its buttons on short phones; the crew shows while it fits ----
 page = await browser.newPage();
 page.on('pageerror', (e) => errs.push(e.message));
 await page.setViewport({ ...PORTRAIT, height: 667 });
@@ -414,14 +414,22 @@ await until(() => window.__game && window.__game.screen === 'play', 15000);
     s.staff[0].xp.plumbing += 8; s.staff[1].xp.service += 3; s.staff[2].xp.taps += 6;
     s.clutchHero = 3;
   });
-  const fin = await until(() => window.__game.screen === 'final' && window.__game.hud.altButton && window.__game.hud.crewChips?.length > 0 &&
-    { alt: window.__game.hud.altButton, chips: window.__game.hud.crewChips, h: innerHeight }, 30000);
-  await sleep(600);
-  if (SHOTS) await page.screenshot({ path: '/tmp/shots/final-crew-667.png' });
-  const bottom = fin && fin.alt.y + fin.alt.h;
-  const inside = fin && fin.chips.every((c) => c.y >= 0 && c.y + c.h <= fin.h && c.h >= 34);
-  check('(k) final card fits a 6-person crew at 375x667', !!fin && fin.chips.length === 6 && inside && bottom <= fin.h - 8,
-    `chips=${fin?.chips.length} (min h ${fin ? Math.min(...fin.chips.map((c) => c.h)) : '-'}px), SAME GAME bottom=${bottom} of ${fin?.h}`);
+  await until(() => window.__game.screen === 'final' && window.__game.hud.altButton, 30000);
+  // 667 = a 375x667 phone's full height; 600 and 548 = the same phone inside Safari's toolbars; 530 = shorter still.
+  const want = { 667: 6, 600: 6, 548: 6, 530: 0 };
+  const seen = [];
+  let ok = true;
+  for (const height of [667, 600, 548, 530]) {
+    await page.setViewport({ ...PORTRAIT, height });
+    await sleep(500);
+    const m = await G(() => ({ b: window.__game.hud.button, alt: window.__game.hud.altButton, chips: window.__game.hud.crewChips, h: innerHeight }));
+    const onScreen = m.b && m.alt && m.b.y >= 0 && m.alt.y + m.alt.h <= m.h - 8;
+    const inside = m.chips.every((c) => c.y >= 0 && c.y + c.h <= m.alt.y && c.h >= 34);
+    ok = ok && m.h === height && onScreen && inside && m.chips.length === want[height];
+    seen.push(`${height}: ${m.chips.length} chips${m.chips.length ? ` (min ${Math.min(...m.chips.map((c) => c.h))}px)` : ''}, SAME GAME bottom ${m.alt.y + m.alt.h}`);
+    if (SHOTS) await page.screenshot({ path: `/tmp/shots/final-crew-${height}.png` });
+  }
+  check('(k) final card keeps both buttons on short phones, crew while it fits', ok, seen.join('; '));
 }
 console.log('INFO pageerrors (all pages):', errs);
 console.log(`${results.filter(Boolean).length}/${results.length} checks passed`);
