@@ -6,6 +6,9 @@ import { botAct, type Strategy } from './sim/bots.ts';
 import { Sim, TICK, type SimEvent, type Problem } from './sim/sim.ts';
 import { SECTIONS, FACILITIES, STAFF_ROOM } from './sim/layout.ts';
 import { PRESETS, type Preset } from './sim/presets.ts';
+import { newSeason, gameSim, endGame, SEASON, type Season, type GameReport } from './sim/season.ts';
+import { openBreak, closeBreak, type Break } from './sim/break.ts';
+import type { Wear } from './sim/infra.ts';
 import { TITLE } from './sim/kinds.ts';
 import { QUIRKS } from './sim/quirks.ts';
 import { buildStadium, groundMat } from './render/stadium.ts';
@@ -24,11 +27,14 @@ const params = new URLSearchParams(location.search);
 const SPEED = Math.max(0.1, Number(params.get('speed') || 1));
 const botParam = params.get('bot'); // 1|nearest, specialist, lazy
 const BOT: Strategy | null = botParam === '1' || botParam === 'nearest' ? 'nearest' : botParam === 'specialist' || botParam === 'lazy' ? botParam : null;
-const AUTOSTART = params.has('autostart');
+// The game is a three-game season (?seed= is the season's seed). ?mode=presets is the single-game flow instead: the
+// presets screen, one game, the final card (the headless checks (a)-(k) run it).
+const MODE: 'season' | 'presets' = params.get('mode') === 'presets' ? 'presets' : 'season';
+const AUTOSTART = params.has('autostart'); // straight into the game (in a season: game 1, past the intro and posting)
 const FORCE_CUT = params.get('shot') === 'drag';
 const SKIP = Number(params.get('skip') || 0); // verification: fast-forward N sim seconds at start
-// ?preset=rookies|deepBench|shinyPipes picks the crew and skips the presets screen (?autostart: rookies unless set)
-const PRESET_PARAM: Preset | null = PRESETS.find((p) => p.id === params.get('preset')) ?? null;
+// Presets mode: ?preset=rookies|deepBench|shinyPipes picks the crew and skips the presets screen (?autostart: rookies unless set)
+const PRESET_PARAM: Preset | null = MODE === 'presets' ? (PRESETS.find((p) => p.id === params.get('preset')) ?? null) : null;
 let preset: Preset = PRESET_PARAM ?? PRESETS[0];
 let seed = Number(params.get('seed') || Math.floor(Math.random() * 1e6));
 
@@ -70,14 +76,20 @@ const fx = new Fx(scene, stadium);
 const postMarkers = new PostMarkers(scene);
 const vizDeps = { fx, crowd, kiosks: stadium.kiosks };
 
-let sim = new Sim(seed, { preset });
+// Season mode: the season, the report of the game just played, and the open break (null between breaks).
+let season: Season | null = MODE === 'season' ? newSeason(seed) : null;
+let report: GameReport | null = null;
+let brk: Break | null = null;
+let sim = season ? gameSim(season) : new Sim(seed, { preset });
 let staffViz = new StaffViz(sim, scene, vizDeps);
-// Wear is fixed for a game in this phase: paint it whenever a new Sim is made.
-const applyWear = () => sim.infra.wear.forEach((w, fid) => stadium.setWear(fid, w));
-applyWear();
+// Wear holds still during a game: it's painted when a game is set up, and at the break after the game's wear.
+const paintWear = (wear: readonly Wear[]) => wear.forEach((w, fid) => stadium.setWear(fid, w));
+paintWear(sim.infra.wear);
+const gameLabel = (s: Season) => `GAME ${s.game + 1} OF ${SEASON.games}`;
 const hud = new Hud(hudCanvas);
-hud.crewTitle = preset.title;
-hud.newGame(seed);
+hud.season = season;
+hud.crewTitle = season ? gameLabel(season) : preset.title;
+hud.newGame(sim.seed);
 const audio = new GameAudio();
 
 // ---- Kenney props (CC0): tailgate tents and the moving trucks ----
@@ -140,6 +152,7 @@ let lightsStep = -1;
 let lightsTimer = 0;
 let finalDelay = -1;
 let vansT = -1;
+const VANS_S = 4; // season mode: seconds of vans before the game report
 let scoreFlash = 0;
 let animT = 0;
 let acc = 0;
@@ -226,16 +239,42 @@ function applyLight(k: number) {
 }
 applyLight(0);
 
-// ---- game flow: presets -> posting -> play -> final/relocated -> presets ----
+// ---- game flow ----
+// Presets mode: presets -> posting -> play -> final/relocated -> presets.
+// Season mode: intro -> (posting -> play -> report -> break) x3 -> wrap-up -> intro; a relocation goes from the vans
+// to the report, then straight to the wrap-up.
+
+// The day's look back to normal: daylight, no vans, no drag, no toasts.
+function resetStage() {
+  night = 0;
+  lightsStep = -1;
+  hud.sweep = -1;
+  applyLight(0);
+  finalDelay = -1;
+  slowT = 0;
+  scoreFlash = 0;
+  vansT = -1;
+  trucks.forEach((t, i) => t && t.position.set(-20 + i * 10, 0, 101));
+  cancelDrag();
+  hud.clearToasts();
+}
+
+// Put a game on the field: its staff figures, its stands' wear, the money counter from zero, a fresh stage.
+// Every new Sim, in either mode, comes through here.
+function setupGame(next: Sim) {
+  sim = next;
+  staffViz.dispose();
+  staffViz = new StaffViz(sim, scene, vizDeps);
+  paintWear(sim.infra.wear);
+  hud.newGame(sim.seed);
+  resetStage();
+}
+
 // A fresh Sim for this seed and crew; its staff stand at the preset's posts until the player moves them.
 function newSim(p: Preset) {
   preset = p;
-  sim = new Sim(seed, { preset: p });
-  staffViz.dispose();
-  staffViz = new StaffViz(sim, scene, vizDeps);
-  applyWear();
   hud.crewTitle = p.title;
-  hud.newGame(seed);
+  setupGame(new Sim(seed, { preset: p }));
 }
 
 function choosePreset(i: number) {
@@ -264,17 +303,70 @@ function startGame() {
 function backToPresets(newSeed: boolean) {
   if (newSeed) seed = (seed * 31 + 7) % 1000003;
   newSim(preset);
-  night = 0;
-  lightsStep = -1;
-  applyLight(0);
-  finalDelay = -1;
-  slowT = 0;
-  vansT = -1;
-  trucks.forEach((t, i) => t && t.position.set(-20 + i * 10, 0, 101));
-  cancelDrag();
-  hud.clearToasts();
   screen = 'presets';
 }
+
+// Season mode: the season's next game, ready for posting (the crew stands where it finished last game).
+function setupSeasonGame(s: Season) {
+  report = null;
+  hud.report = null;
+  hud.crewTitle = gameLabel(s);
+  setupGame(gameSim(s));
+}
+
+// A new season on this seed, at its intro.
+function startSeason() {
+  season = newSeason(seed);
+  brk = null;
+  hud.season = season;
+  setupSeasonGame(season);
+  screen = 'intro';
+}
+
+// The season settles each game once, the moment its sim ends (the final whistle or the vans).
+let settled: Sim | null = null;
+function settle() {
+  if (!season || settled === sim) return;
+  settled = sim;
+  report = endGame(season, sim);
+  hud.report = report;
+}
+
+// TO THE BREAK, or SEASON WRAP-UP once the season is over (after game 3, or the vans).
+function leaveReport() {
+  if (!season || !report) return;
+  if (report.seasonOver) {
+    screen = 'summary';
+    return;
+  }
+  brk = openBreak(season);
+  resetStage();
+  paintWear(season.infra.wear); // the stands as the game left them
+  screen = 'break';
+}
+
+// KICK OFF: the break's orders land, then the next game's posting.
+function kickOff() {
+  if (!season || !brk) return;
+  closeBreak(brk);
+  brk = null;
+  setupSeasonGame(season);
+  screen = 'posting';
+}
+
+// RUN IT BACK: a new season on a new seed.
+function runItBack() {
+  seed = (seed * 31 + 7) % 1000003;
+  startSeason();
+}
+
+// What each season card's one button does: START SEASON, TO THE BREAK / SEASON WRAP-UP, KICK OFF, RUN IT BACK.
+const SEASON_BUTTON = {
+  intro: () => { screen = 'posting'; },
+  report: leaveReport,
+  break: kickOff,
+  summary: runItBack,
+};
 
 // Run a screen change after the button's squash, once per tap.
 function later(fn: () => void) {
@@ -391,9 +483,10 @@ function handle(e: SimEvent) {
       break;
     }
     case 'relocated':
+      settle();
       slowT = 0;
-      screen = 'relocated';
-      hud.city = RELOCATION_CITIES[seed % RELOCATION_CITIES.length];
+      screen = 'relocated'; // the vans; in a season the report follows them (VANS_S)
+      hud.city = RELOCATION_CITIES[sim.seed % RELOCATION_CITIES.length];
       night = 1;
       applyLight(1);
       vansT = 0;
@@ -401,6 +494,7 @@ function handle(e: SimEvent) {
       audio.vans();
       break;
     case 'final':
+      settle();
       slowT = 0;
       audio.finalHorn(e.stars);
       break;
@@ -428,6 +522,13 @@ hudCanvas.addEventListener('pointerdown', (e) => {
   const p = pointer(e);
   audio.unlock();
   if (switching || drag || landscape()) return; // one finger drags at a time; nothing under the rotate prompt
+  if (screen === 'intro' || screen === 'report' || screen === 'break' || screen === 'summary') {
+    if (hud.hitButton(p.x, p.y)) {
+      hud.pressButton(0);
+      later(SEASON_BUTTON[screen]);
+    }
+    return;
+  }
   if (screen === 'presets') {
     const i = hud.hitPreset(p.x, p.y);
     if (i != null) {
@@ -507,7 +608,7 @@ let ready = false;
 document.fonts.load('20px "Lilita One"').then(() => {
   hud.fontReady = true;
   ready = true;
-  screen = PRESET_PARAM ? 'posting' : 'presets';
+  screen = season ? 'intro' : PRESET_PARAM ? 'posting' : 'presets';
   drawScoreboard();
   if (AUTOSTART) startGame();
 });
@@ -538,7 +639,7 @@ function frame(now: number) {
   }
   if (finalDelay >= 0) {
     finalDelay -= rdt;
-    if (finalDelay < 0) screen = 'final';
+    if (finalDelay < 0) screen = season ? 'report' : 'final';
   }
   if (lightsStep >= 0) {
     lightsTimer += rdt;
@@ -579,9 +680,10 @@ function frame(now: number) {
   staffViz.update(sim, animT, dt);
   fx.update(sim, animT, dt, cut);
 
-  // vans drive off with the team
+  // vans drive off with the team; in a season the game report comes up once they've had their moment
   if (vansT >= 0) {
     vansT += rdt;
+    if (season && screen === 'relocated' && vansT >= VANS_S) screen = 'report';
     trucks.forEach((t, i) => {
       if (!t) return;
       // the convoy rumbles across midfield and out of town
@@ -624,6 +726,9 @@ requestAnimationFrame(frame);
   get drag() { return drag; },
   get cut() { return cut; },
   get seed() { return seed; },
+  get season() { return season; },
+  get report() { return report; },
+  get brk() { return brk; },
   get slow() { return slowT; },
   get props() { return trucks.filter(Boolean).length; },
   get info() { return { calls: renderer.info.render.calls, tris: renderer.info.render.triangles }; },
