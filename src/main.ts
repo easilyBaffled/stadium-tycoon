@@ -7,9 +7,13 @@ import { Sim, TICK, type SimEvent, type Problem } from './sim/sim.ts';
 import { SECTIONS, FACILITIES, STAFF_ROOM } from './sim/layout.ts';
 import { PRESETS, type Preset } from './sim/presets.ts';
 import { newSeason, gameSim, endGame, SEASON, type Season, type GameReport } from './sim/season.ts';
-import { openBreak, closeBreak, type Break } from './sim/break.ts';
+import {
+  openBreak, closeBreak, addOrder, cancelOrder, release, canRelease, whyNot, available, orderCost, projectedWear,
+  type Break, type Order, type Refusal,
+} from './sim/break.ts';
 import type { Wear } from './sim/infra.ts';
-import { TITLE } from './sim/kinds.ts';
+import type { StaffMember } from './sim/staff.ts';
+import { TITLE, type System, type XpKind } from './sim/kinds.ts';
 import { QUIRKS } from './sim/quirks.ts';
 import { buildStadium, groundMat } from './render/stadium.ts';
 import { Crowd } from './render/crowd.ts';
@@ -18,7 +22,8 @@ import { StaffViz } from './render/staffViz.ts';
 import { Fx } from './render/fx.ts';
 import { PostMarkers, type PostScreen } from './render/posts.ts';
 import { toon, addOutline, outlineUniforms, rimUniform } from './render/toon.ts';
-import { Hud, type Screen, type Tag } from './ui/hud.ts';
+import { Hud, TRAIN_KINDS, type BreakHit, type BreakPanel, type BreakView, type Screen, type Tag } from './ui/hud.ts';
+import { REFUSAL_WORD } from './ui/breakLayout.ts';
 import { retarget, startDrag, ownsPointer, type DragState, type DropScene } from './ui/drop.ts';
 import { GameAudio } from './audio/audio.ts';
 
@@ -75,11 +80,13 @@ const field = new FieldViz(scene);
 const fx = new Fx(scene, stadium);
 const postMarkers = new PostMarkers(scene);
 const vizDeps = { fx, crowd, kiosks: stadium.kiosks };
+const NO_TROUBLE = { problems: [] }; // what Fx draws during the break
 
 // Season mode: the season, the report of the game just played, and the open break (null between breaks).
 let season: Season | null = MODE === 'season' ? newSeason(seed) : null;
 let report: GameReport | null = null;
 let brk: Break | null = null;
+let view: BreakView | null = null; // the break screen's open card and stand positions, while a break is open
 let sim = season ? gameSim(season) : new Sim(seed, { preset });
 let staffViz = new StaffViz(sim, scene, vizDeps);
 // Wear holds still during a game: it's painted when a game is set up, and at the break after the game's wear.
@@ -162,17 +169,21 @@ let frames = 0;
 let switching = false; // a screen-changing tap is in flight
 
 // ---- layout ----
-function resize() {
-  const w = window.innerWidth, h = window.innerHeight;
-  const dpr = Math.min(window.devicePixelRatio || 1, 2);
-  renderer.setPixelRatio(dpr);
-  renderer.setSize(w, h, false);
-  hud.resize(w, h, dpr);
-  outlineUniforms.uResolution.value.set(w, h);
-  // fit the stadium between the HUD's top block and the staff bench
-  const availTop = hud.topBottom + 2;
-  const availBot = hud.benchTop + 6;
-  const ext = { l: -59, r: 59, b: -79, t: 92 };
+// What the camera frames, in its view plane: the whole bowl with the scoreboard and the staff room on game day; on the
+// break's shorter stage, the bowl and the scoreboard (the staff room and the lot go under the bench).
+const GAME_EXT = { l: -59, r: 59, b: -79, t: 92 };
+const BREAK_EXT = { l: -57, r: 57, b: -71, t: 92 };
+let framed = '';
+function frameCamera() {
+  const onBreak = screen === 'break';
+  const key = `${hud.w}x${hud.h}:${onBreak}`;
+  if (key === framed) return;
+  framed = key;
+  const w = hud.w, h = hud.h;
+  // fit the stadium between the HUD's top block and the staff bench (on the break, its stage)
+  const availTop = onBreak ? hud.breakFrame.stage.top : hud.topBottom + 2;
+  const availBot = onBreak ? hud.breakFrame.stage.bottom : hud.benchTop + 6;
+  const ext = onBreak ? BREAK_EXT : GAME_EXT;
   const ppw = Math.min(w / (ext.r - ext.l), (availBot - availTop) / (ext.t - ext.b));
   const sy = (availTop + availBot) / 2;
   const cyv = (ext.t + ext.b) / 2;
@@ -181,6 +192,16 @@ function resize() {
   camera.top = cyv + sy / ppw;
   camera.bottom = cyv - (h - sy) / ppw;
   camera.updateProjectionMatrix();
+}
+function resize() {
+  const w = window.innerWidth, h = window.innerHeight;
+  const dpr = Math.min(window.devicePixelRatio || 1, 2);
+  renderer.setPixelRatio(dpr);
+  renderer.setSize(w, h, false);
+  hud.resize(w, h, dpr);
+  outlineUniforms.uResolution.value.set(w, h);
+  framed = '';
+  frameCamera();
 }
 window.addEventListener('resize', resize);
 resize();
@@ -259,12 +280,13 @@ function resetStage() {
   hud.clearToasts();
 }
 
-// Put a game on the field: its staff figures, its stands' wear, the money counter from zero, a fresh stage.
-// Every new Sim, in either mode, comes through here.
+// Put a game on the field: its staff figures, its stands' wear, the money counter from zero, a fresh stage (nothing of
+// the last game's trouble left on it). Every new Sim, in either mode, comes through here.
 function setupGame(next: Sim) {
   sim = next;
   staffViz.dispose();
   staffViz = new StaffViz(sim, scene, vizDeps);
+  fx.clear();
   paintWear(sim.infra.wear);
   hud.newGame(sim.seed);
   resetStage();
@@ -317,7 +339,7 @@ function setupSeasonGame(s: Season) {
 // A new season on this seed, at its intro.
 function startSeason() {
   season = newSeason(seed);
-  brk = null;
+  closeView();
   hud.season = season;
   setupSeasonGame(season);
   screen = 'intro';
@@ -340,18 +362,129 @@ function leaveReport() {
     return;
   }
   brk = openBreak(season);
+  view = { brk, panel: 'none', staff: null, picking: false, sure: 0, stands: [] };
+  hud.brkView = view;
   resetStage();
-  paintWear(season.infra.wear); // the stands as the game left them
+  // the break's stage: the stands as the game left them, no trouble and no staff (the next game builds its own)
+  fx.clear();
+  staffViz.dispose();
+  paintBreakWear();
   screen = 'break';
+}
+
+function closeView() {
+  brk = null;
+  view = null;
+  hud.brkView = null;
 }
 
 // KICK OFF: the break's orders land, then the next game's posting.
 function kickOff() {
   if (!season || !brk) return;
   closeBreak(brk);
-  brk = null;
+  closeView();
   setupSeasonGame(season);
   screen = 'posting';
+}
+
+// ---- the break: taps place and cancel work orders ----
+// Every stand painted as it will be after the pending patches.
+function paintBreakWear() {
+  if (brk) FACILITIES.forEach((_, i) => stadium.setWear(i, projectedWear(brk!, i)));
+}
+
+// Refused: nothing happens but a bonk and the reason, in one word, popped where the tap was aimed.
+function refuse(r: Refusal, at: { x: number; y: number }) {
+  audio.drop(false);
+  hud.pop(REFUSAL_WORD[r], at.x, at.y, C.cream);
+}
+
+// Place an order (after the squash), or refuse it on the spot with the word its target shows.
+function order(o: Order, key: string, at: { x: number; y: number }, then?: () => void) {
+  if (!brk) return;
+  const why = whyNot(brk, o);
+  if (why) return refuse(why, at);
+  hud.pressKey(key);
+  later(() => {
+    if (!brk || addOrder(brk, o) !== true) return;
+    audio.drop(true);
+    paintBreakWear();
+    then?.();
+  });
+}
+
+// Squash a target, then act; taps during the squash are ignored, so a double tap acts once.
+function act(key: string, fn: () => void) {
+  hud.pressKey(key);
+  audio.pickup();
+  later(fn);
+}
+
+// A target that just changed under the finger ignores taps for a moment, so the second tap of a slower double tap
+// can't act on what it turned into: the order that slid into a cancelled slot, SURE? on RELEASE, a toggle's undo.
+const SETTLE_MS = 400;
+const changed = new Map<string, number>();
+const justChanged = (...keys: string[]) => keys.forEach((k) => changed.set(k, performance.now()));
+const unsettled = (key: string) => performance.now() - (changed.get(key) ?? -Infinity) < SETTLE_MS;
+// A hit's key: what squashes (hud.pressKey) and what just changed. Panel targets go by their id.
+const hitKey = (h: BreakHit) =>
+  h.kind === 'panel' ? h.id : h.kind === 'stand' ? `stand:${h.facility}` : h.kind === 'kickoff' ? 'kickoff' : `${h.kind}:${h.i}`;
+
+function breakTap(p: { x: number; y: number }) {
+  if (!brk || !view || !season) return;
+  const b = brk, v = view, crew = season.crew;
+  // which card is open (a staffer's, the hiring board, upgrades, or none), fresh: no picker, no SURE?
+  const show = (panel: BreakPanel, staff: StaffMember | null = null) => Object.assign(v, { panel, staff, picking: false, sure: 0 });
+  const hit = hud.hitBreak(p.x, p.y);
+  if (!hit || unsettled(hitKey(hit))) return;
+  const above = (r?: { x: number; y: number; w: number }) => (r ? { x: r.x + r.w / 2, y: r.y } : p);
+  switch (hit.kind) {
+    case 'kickoff':
+      hud.pressButton(0);
+      later(kickOff);
+      return;
+    case 'slot':
+      if (b.orders[hit.i]) {
+        act(hitKey(hit), () => {
+          cancelOrder(b, hit.i);
+          paintBreakWear();
+          justChanged(...[0, 1, 2].filter((j) => j >= hit.i).map((j) => `slot:${j}`)); // the orders after it slid left
+        });
+      }
+      return;
+    case 'token':
+      act(hitKey(hit), () => show('staff', crew[hit.i]));
+      return;
+    case 'stand': {
+      const s = v.stands[hit.facility];
+      order({ kind: 'patch', facility: hit.facility }, hitKey(hit), { x: s.x, y: s.top - 24 });
+      return;
+    }
+  }
+  const id = hit.id;
+  const at = above(hud.panelHits.find((r) => r.id === id));
+  const m = v.staff;
+  if (id === 'hire' || id === 'upgrades') {
+    act(id, () => {
+      show(v.panel === id ? 'none' : id);
+      justChanged(id);
+    });
+  } else if (id === 'close') act(id, () => show('none'));
+  else if (id.startsWith('cand:')) order({ kind: 'hire', candidate: Number(id.slice(5)) }, id, at);
+  else if (id.startsWith('sys:')) order({ kind: 'upgrade', system: id.slice(4) as System }, id, at);
+  else if (!m) return;
+  else if (id === 'train') {
+    const why = whyNot(b, { kind: 'train', staff: m, xp: 'service' }); // the kind doesn't change the answer
+    if (why) refuse(why, at);
+    else act(id, () => { v.picking = !v.picking; justChanged(id); });
+  } else if (id.startsWith('kind:')) {
+    const xp = id.slice(5) as XpKind;
+    if (TRAIN_KINDS.includes(xp)) order({ kind: 'train', staff: m, xp }, id, at, () => { v.picking = false; });
+  } else if (id === 'release') {
+    if (!canRelease(b, m)) refuse('lastActive', at);
+    else if (v.sure > 0) act(id, () => { if (release(b, m)) show('none'); });
+    else act(id, () => { v.sure = 2; justChanged(id); });
+  }
 }
 
 // RUN IT BACK: a new season on a new seed.
@@ -360,11 +493,11 @@ function runItBack() {
   startSeason();
 }
 
-// What each season card's one button does: START SEASON, TO THE BREAK / SEASON WRAP-UP, KICK OFF, RUN IT BACK.
+// What each season card's one button does: START SEASON, TO THE BREAK / SEASON WRAP-UP, RUN IT BACK. (The break has
+// its own taps: breakTap.)
 const SEASON_BUTTON = {
   intro: () => { screen = 'posting'; },
   report: leaveReport,
-  break: kickOff,
   summary: runItBack,
 };
 
@@ -522,7 +655,8 @@ hudCanvas.addEventListener('pointerdown', (e) => {
   const p = pointer(e);
   audio.unlock();
   if (switching || drag || landscape()) return; // one finger drags at a time; nothing under the rotate prompt
-  if (screen === 'intro' || screen === 'report' || screen === 'break' || screen === 'summary') {
+  if (screen === 'break') return breakTap(p);
+  if (screen === 'intro' || screen === 'report' || screen === 'summary') {
     if (hud.hitButton(p.x, p.y)) {
       hud.pressButton(0);
       later(SEASON_BUTTON[screen]);
@@ -659,8 +793,8 @@ function frame(now: number) {
   }
   scoreFlash = Math.max(0, scoreFlash - rdt);
 
-  // cutaway while dragging and while posting the crew
-  const wantCut = drag || FORCE_CUT || screen === 'posting' ? 1 : 0;
+  // cutaway while dragging, while posting the crew, and through the break
+  const wantCut = drag || FORCE_CUT || screen === 'posting' || screen === 'break' ? 1 : 0;
   cut += (wantCut - cut) * Math.min(1, rdt * 14);
   if (Math.abs(cut - wantCut) < 0.01) cut = wantCut;
   const op = 1 - 0.84 * cut;
@@ -673,12 +807,12 @@ function frame(now: number) {
   stadium.bowlMat.opacity = op;
   stadium.bowlOutline.visible = cut < 0.05;
   crowd.setOpacity(1 - 0.85 * cut);
-  postMarkers.setVisible(cut > 0.5);
+  postMarkers.setVisible(cut > 0.5 && screen !== 'break');
 
   crowd.update(sim, animT, dt);
   field.update(sim, animT, dt);
   staffViz.update(sim, animT, dt);
-  fx.update(sim, animT, dt, cut);
+  fx.update(screen === 'break' ? NO_TROUBLE : sim, animT, dt, cut); // the finished game's trouble stays off the break
 
   // vans drive off with the team; in a season the game report comes up once they've had their moment
   if (vansT >= 0) {
@@ -700,6 +834,7 @@ function frame(now: number) {
   }
 
   if (Math.floor(animT * 10) % 3 === 0) drawScoreboard();
+  frameCamera();
 
   // problem tags and post markers on screen
   tags = sim.problems.map((p) => {
@@ -708,6 +843,10 @@ function frame(now: number) {
   });
   posts = postMarkers.screenPositions(camera, hud.w, hud.h);
   if (drag) retarget(drag, dropScene(), openProblem);
+  if (view) {
+    view.sure = Math.max(0, view.sure - rdt);
+    view.stands = FACILITIES.map((f) => ({ ...worldToScreen(f.x, 2, f.z), top: worldToScreen(f.x, 11, f.z).y }));
+  }
 
   audio.crowd(sim.excitement, sim.mood, screen === 'play', rdt);
   renderer.render(scene, camera);
@@ -729,6 +868,11 @@ requestAnimationFrame(frame);
   get season() { return season; },
   get report() { return report; },
   get brk() { return brk; },
+  /** The break's money left to spend, and what an order would cost (null with no break open). */
+  get available() { return brk ? available(brk) : null; },
+  cost: (o: Order) => (brk ? orderCost(brk, o) : null),
+  /** How much trouble the stage shows: beacons, geysers, gulls, hot dogs, flames and smoke. */
+  get troubleShown() { return fx.troubleShown(); },
   get slow() { return slowT; },
   get props() { return trucks.filter(Boolean).length; },
   get info() { return { calls: renderer.info.render.calls, tris: renderer.info.render.triangles }; },

@@ -3,14 +3,19 @@
 import { C, hex, TEAM } from '../config.ts';
 import { drawIcon, type IconName } from './icons.ts';
 import { LINE_WORK_S, type Sim, type ProblemKind, REVENUE_TARGET } from '../sim/sim.ts';
-import { KIND_OF, SPEC_TITLE, type Size, type XpKind } from '../sim/kinds.ts';
+import { KIND_OF, SPEC_TITLE, type Size, type System, type XpKind } from '../sim/kinds.ts';
 
 export { SPEC_TITLE };
-import { primarySpecialty, level, levelProgress, type StaffMember } from '../sim/staff.ts';
+import { primarySpecialty, level, levelProgress, wage, XP_KINDS, SPECIALTY_XP, type StaffMember } from '../sim/staff.ts';
 import { growthBadge } from './growth.ts';
 import { finalLayout } from './finalLayout.ts';
 import { cardLayout } from './cardLayout.ts';
+import { breakLayout, slotLabel, REFUSAL_WORD, type BreakLayout } from './breakLayout.ts';
 import { SEASON, type Season, type GameReport, type Story } from '../sim/season.ts';
+import {
+  available, canRelease, orderCost, orderIndex, projectedSystem, whyNot, type Break, type Order,
+} from '../sim/break.ts';
+import { FACILITIES, type FacilityType } from '../sim/layout.ts';
 import { QUIRKS } from '../sim/quirks.ts';
 import { PRESETS } from '../sim/presets.ts';
 import { LOOK, type Spec } from '../render/staffViz.ts';
@@ -74,6 +79,36 @@ interface Wrapped {
   size: number;
 }
 
+// The break screen's view: which card is open, and where the stands are on screen. Main owns it; the HUD draws it.
+export type BreakPanel = 'none' | 'hire' | 'upgrades' | 'staff';
+export interface BreakView {
+  brk: Break;
+  panel: BreakPanel;
+  staff: StaffMember | null; // the staff card's staffer
+  picking: boolean; // the staff card shows TRAIN's kind picker
+  sure: number; // seconds left to confirm RELEASE (0: not asked)
+  stands: { x: number; y: number; top: number }[]; // per facility: the kiosk on screen, and the spot above it
+}
+/** What a tap on the break screen landed on. Panel ids: hire, upgrades, close, train, release, kind:<xp>, cand:<i>, sys:<system>. */
+export type BreakHit =
+  | { kind: 'kickoff' }
+  | { kind: 'slot'; i: number }
+  | { kind: 'token'; i: number }
+  | { kind: 'stand'; facility: number }
+  | { kind: 'panel'; id: string };
+// What the play checks read: each stand's hit box (wear as it stands, the word if an order is refused, a pending
+// patch), and each of the open panel's targets.
+export interface StandHit extends Rect { facility: number; wear: string; off: string | null; ordered: boolean }
+export interface PanelHit extends Rect { id: string; off: string | null; ordered: boolean }
+
+// TRAIN's picker: the kinds a staffer can train in (the cannon is a wildcard, learned only on the job).
+export const TRAIN_KINDS: XpKind[] = ['plumbing', 'grills', 'taps', 'netting', 'service'];
+const SYSTEMS: System[] = ['plumbing', 'grills', 'taps', 'netting'];
+const STAND_ICON: Record<FacilityType, IconName> = { bath: 'plunger', dogs: 'hot-dog', beer: 'beer-stein', merch: 't-shirt' };
+const STAND_KIND: Record<FacilityType, Spec> = { bath: 'plumbing', dogs: 'grills', beer: 'taps', merch: 'generic' };
+// The staff card's TRAIN and RELEASE row, the CLOSE button on a card's top edge, a hiring-board card's fixed rows.
+const CARD = { pad: 30, row: 48, close: 84, gap: 8, story: 16 } as const;
+
 // Season card geometry. Report: card top to its first story line, and a story line's height. Wrap-up: a game row,
 // and a crew row's name line plus each of its story lines.
 const REPORT = { head: 222, line: 18 } as const;
@@ -109,6 +144,17 @@ export class Hud {
   storyRows: Rect[] = [];
   gameRows: Rect[] = [];
   texts: string[] = [];
+  // The break screen (season mode): its view, its frame, and what it drew this frame for taps and the play checks.
+  brkView: BreakView | null = null;
+  breakFrame!: BreakLayout;
+  slotRects: Rect[] = [];
+  standHits: StandHit[] = [];
+  benchTokens: Rect[] = [];
+  panelHits: PanelHit[] = [];
+  private cardRect: Rect | null = null;
+  private shownMoney = 0;
+  private moneyView: BreakView | null = null;
+  private pressK: { key: string; t: number } | null = null; // a break target squashing, by key (slot:0, cand:1, hire...)
   muteRect: Rect = { x: 0, y: 0, w: 0, h: 0 };
   bench: Rect = { x: 0, y: 0, w: 0, h: 0 }; // the bench panel, its STAFF tab included
   topBottom = 0; // y where the HUD's top block ends
@@ -164,6 +210,7 @@ export class Hud {
     this.bench = { x: bx, y: this.benchTop - 12, w: bw, h: benchH + 12 };
     this.tokenCount = -1;
     this.topBottom = this.safe.top + 8 + 62 + 10 + 34;
+    this.breakFrame = breakLayout({ w: this.w, h: this.h, safeTop: this.safe.top, safeBottom: this.safe.bottom });
   }
 
   // As many tokens as there are staff (1–6), centred; fewer staff get wider spacing so names fit.
@@ -219,6 +266,36 @@ export class Hud {
 
   pressPreset(i: number) {
     this.press = { kind: 'preset', id: i, t: 0.18 };
+  }
+
+  /** Squash a break target: slot:<i>, token:<i>, stand:<f>, or a panel id. */
+  pressKey(key: string) {
+    this.pressK = { key, t: 0.18 };
+  }
+
+  private pressedK(key: string) {
+    return this.pressK && this.pressK.key === key ? this.pressK.t / 0.18 : 0;
+  }
+
+  /** The break target under (x, y). An open card covers the stage (and the bench, when it reaches that far). */
+  hitBreak(x: number, y: number): BreakHit | null {
+    if (this.button && inRect(this.button, x, y, 6)) return { kind: 'kickoff' };
+    const p = this.panelHits.find((r) => inRect(r, x, y, 2));
+    if (p) return { kind: 'panel', id: p.id };
+    if (this.cardRect && inRect(this.cardRect, x, y)) return null;
+    const s = this.slotRects.findIndex((r) => inRect(r, x, y, 2));
+    if (s >= 0) return { kind: 'slot', i: s };
+    // a token plus its pips and name below, as on game day
+    const t = this.benchTokens.findIndex((r) => x >= r.x - 4 && x <= r.x + r.w + 4 && y >= r.y - 8 && y <= r.y + r.h + 40);
+    if (t >= 0) return { kind: 'token', i: t };
+    if (this.brkView?.panel !== 'none') return null;
+    let best: StandHit | null = null;
+    for (const h of this.standHits) {
+      if (!inRect(h, x, y)) continue;
+      const d = (q: StandHit) => Math.hypot(q.x + q.w / 2 - x, q.y + q.h / 2 - y);
+      if (!best || d(h) < d(best)) best = h;
+    }
+    return best ? { kind: 'stand', facility: best.facility } : null;
   }
 
   hitToken(x: number, y: number): number | null {
@@ -365,10 +442,19 @@ export class Hud {
     this.storyRows = [];
     this.gameRows = [];
     this.texts = [];
+    this.slotRects = [];
+    this.standHits = [];
+    this.benchTokens = [];
+    this.panelHits = [];
+    this.cardRect = null;
     if (this.tokenCount !== sim.staff.length) this.layoutTokens(sim.staff.length);
     if (this.press) {
       this.press.t -= dt;
       if (this.press.t <= 0) this.press = null;
+    }
+    if (this.pressK) {
+      this.pressK.t -= dt;
+      if (this.pressK.t <= 0) this.pressK = null;
     }
     if (this.w > this.h * 1.05) return this.rotatePrompt();
     if (screen === 'loading' || !this.fontReady) return this.loading(t);
@@ -376,7 +462,7 @@ export class Hud {
     if (this.sweep >= 0) this.drawSweep();
     if (screen === 'presets') return this.presets(t);
     if (screen === 'intro') return this.intro(t);
-    if (screen === 'break') return this.breakCard();
+    if (screen === 'break') return this.breakScreen(t, dt);
     if (screen === 'summary') return this.wrapUp();
     if (screen === 'posting') {
       this.postLabels(posts, drag, true);
@@ -1139,24 +1225,545 @@ export class Hud {
     this.button_(r.seasonOver ? 'SEASON WRAP-UP' : 'TO THE BREAK', cx, L.buttonY, pw - 60, C.good);
   }
 
-  // The break between games. A placeholder until the real break screen: the money, which game is next, KICK OFF.
-  private breakCard() {
-    const s = this.season;
-    if (!s) return;
-    this.dim();
-    const cx = this.w / 2;
-    const pw = Math.min(this.w - 32, 340);
-    const ph = 212;
-    const py = Math.max(this.safe.top + 40, this.h / 2 - ph / 2 - 20);
-    this.panel(cx - pw / 2, py, pw, ph, C.cream, 14, 6, 3);
-    this.tab('BREAK', cx, py);
-    const cash = dollars(s.money);
-    const z = this.fit(cash, 40, pw - 100);
-    const x0 = cx - (36 + this.measure(cash, z)) / 2; // the coins, then the number, centred together
-    drawIcon(this.ctx, 'two-coins', x0 + 14, py + 64, 30, hex(C.gold), INK, 2);
-    this.text(cash, x0 + 36, py + 64, z, s.money < 0 ? C.bad : C.gold, 'left', 3);
-    this.text(`GAME ${s.game + 1} OF ${SEASON.games} NEXT`, cx, py + 108, 20, C.home, 'center', 0);
-    this.button_('KICK OFF', cx, py + 156, pw - 60, C.good);
+  // ---------- the break ----------
+  // Top: the title, fan mood at next game's start, the money left to spend, three order slots. Middle: the stadium
+  // in its cutaway with a badge on every stand that needs patching. Bottom: the bench, HIRE, UPGRADES and KICK OFF.
+  // A tapped token, HIRE or UPGRADES opens a card over the stage. Anything an order can't be placed on is greyed
+  // with its reason in one word.
+  private breakScreen(t: number, dt: number) {
+    const v = this.brkView;
+    if (!v) return;
+    const L = this.breakFrame;
+    this.breakStands(v, t);
+    if (v.panel === 'none' && !v.brk.orders.length && L.stage.bottom - L.stage.top > 300) {
+      this.text('TAP A WORN STAND TO PATCH IT', this.w / 2, (L.stage.top + L.stage.bottom) / 2, 16, C.cream, 'center', 3); // over the field
+    }
+    this.breakTop(v, L, dt);
+    this.breakBench(v, L);
+    this.toggleButton('HIRE', 'hire', L.hire, v.panel === 'hire');
+    this.toggleButton('UPGRADES', 'upgrades', L.upgrades, v.panel === 'upgrades');
+    this.button_('KICK OFF', L.kickoff.x + L.kickoff.w / 2, L.kickoff.y + L.kickoff.h / 2, L.kickoff.w, C.good);
+    if (v.panel !== 'none') {
+      if (v.panel === 'staff' && v.staff) this.staffCard(v, v.staff, L);
+      else if (v.panel === 'hire') this.hireBoard(v, L);
+      else if (v.panel === 'upgrades') this.upgradesPanel(v, L);
+    }
+    this.drawPops(dt);
+  }
+
+  // The one word an order is refused with, or null when it can be placed (or is already placed: it shows a check).
+  private offWord(b: Break, o: Order) {
+    if (orderIndex(b, o) >= 0) return null;
+    const r = whyNot(b, o);
+    return r ? REFUSAL_WORD[r] : null;
+  }
+
+  // Badges on the stands: gold (worn) or red (failing) with a wrench, grey when a patch can't be ordered, green with a
+  // check once one is. Good stands get none. A side stand's badge sits outside it, an end stand's above it, so they
+  // stay apart on a short screen. Each stand's hit box is as big as 64x56 allows without reaching a neighbour.
+  private breakStands(v: BreakView, t: number) {
+    const b = v.brk;
+    const pts = v.stands;
+    pts.forEach((p, i) => {
+      let hw = 32, hh = 28;
+      for (let j = 0; j < pts.length; j++) {
+        if (j === i) continue;
+        const dx = Math.abs(pts[j].x - p.x), dy = Math.abs(pts[j].y - p.y);
+        if (dx >= 2 * hw || dy >= 2 * hh) continue;
+        if (dx / hw > dy / hh) hw = Math.max(12, dx / 2 - 1);
+        else hh = Math.max(12, dy / 2 - 1);
+      }
+      const o: Order = { kind: 'patch', facility: i };
+      const wear = b.season.infra.wear[i];
+      const ordered = orderIndex(b, o) >= 0;
+      const off = this.offWord(b, o);
+      const s0 = Math.max(20, Math.min(30, (p.y - p.top) * 2));
+      const side = FACILITIES[i].side;
+      const out = side === 'west' ? -1 : side === 'east' ? 1 : 0; // outward on screen
+      const hx = p.x + (out * (s0 / 2 + 9)) / 2; // a side stand's box reaches out over its badge
+      this.standHits.push({ x: hx - hw, y: p.y - hh, w: hw * 2, h: hh * 2, facility: i, wear, off, ordered });
+      if (wear === 'good' && !ordered) return;
+      const k = this.pressedK(`stand:${i}`);
+      const failing = wear === 'failing' && !ordered && !off;
+      const s = s0 * (1 - k * 0.15) * (failing ? 1 + 0.08 * Math.sin(t * 7 + i) : 1);
+      const fill = ordered ? C.good : off ? C.concrete : failing ? C.bad : C.gold;
+      const x = out ? p.x + out * (s0 / 2 + 9) : p.x;
+      const y = (out ? p.y - 2 : p.top - s0 / 2) + k * 3;
+      const c = this.ctx;
+      c.beginPath();
+      if (out) { // a pointer from the badge's inner edge to the stand
+        c.moveTo(x - out * (s / 2 - 2), y - 6);
+        c.lineTo(x - out * (s / 2 - 2), y + 6);
+        c.lineTo(x - out * (s / 2 + 7), y);
+      } else {
+        c.moveTo(x - 6, y + s / 2 - 2);
+        c.lineTo(x + 6, y + s / 2 - 2);
+        c.lineTo(x, y + s / 2 + 8);
+      }
+      c.closePath();
+      c.fillStyle = hex(fill);
+      c.fill();
+      c.lineWidth = 2.5;
+      c.strokeStyle = INK;
+      c.stroke();
+      this.panel(x - s / 2, y - s / 2, s, s, fill, 6, 3, 2.5);
+      if (ordered) this.checkMark(x, y, s * 0.62);
+      else if (failing) drawIcon(c, 'monkey-wrench', x, y, s * 0.7, hex(C.cream), INK, 1.5);
+      else drawIcon(c, 'monkey-wrench', x, y, s * 0.7, INK);
+    });
+  }
+
+  // A check: cream with an ink outline.
+  private checkMark(x: number, y: number, s: number) {
+    const c = this.ctx;
+    c.beginPath();
+    c.moveTo(x - s * 0.42, y + s * 0.02);
+    c.lineTo(x - s * 0.12, y + s * 0.32);
+    c.lineTo(x + s * 0.44, y - s * 0.3);
+    c.lineCap = 'round';
+    c.lineJoin = 'round';
+    c.strokeStyle = INK;
+    c.lineWidth = Math.max(5, s * 0.36);
+    c.stroke();
+    c.strokeStyle = hex(C.cream);
+    c.lineWidth = Math.max(2.5, s * 0.18);
+    c.stroke();
+    c.lineCap = 'butt';
+  }
+
+  // A green check badge, centred at (x, y).
+  private checkBadge(x: number, y: number, r = 11) {
+    const c = this.ctx;
+    c.beginPath();
+    c.arc(x, y, r, 0, Math.PI * 2);
+    c.fillStyle = hex(C.good);
+    c.fill();
+    c.lineWidth = 2.5;
+    c.strokeStyle = INK;
+    c.stroke();
+    this.checkMark(x, y, r * 1.1);
+  }
+
+  // A refusal word in a small ink tag, right-aligned at x and centred on y.
+  private stamp(word: string, x: number, y: number) {
+    const w = this.measure(word, 14) + 14;
+    this.panel(x - w, y - 10, w, 20, C.ink, 4, 0, 2);
+    this.text(word, x - w / 2, y + 1, 14, C.cream, 'center', 0);
+  }
+
+  // A round badge in a kind's color with its icon, as the tokens draw it.
+  private kindBadge(spec: Spec, x: number, y: number, r: number, icon: IconName = LOOK[spec].icon) {
+    const c = this.ctx;
+    c.beginPath();
+    c.arc(x, y, r, 0, Math.PI * 2);
+    c.fillStyle = hex(LOOK[spec].color);
+    c.fill();
+    c.lineWidth = 2;
+    c.strokeStyle = INK;
+    c.stroke();
+    const ink = INK_ICON.has(spec);
+    drawIcon(c, icon, x, y, r * 1.35, ink ? INK : hex(C.cream), ink ? undefined : INK, 1.2);
+  }
+
+  // Up to `max` lines of copy wrapped at spaces within maxW; the last one kept ends in "..." when there's more.
+  private wrapLines(s: string, maxW: number, size: number, max: number): string[] {
+    if (max <= 0) return [];
+    const out: string[] = [];
+    let line = '';
+    for (const w of s.split(' ')) {
+      const next = line ? `${line} ${w}` : w;
+      if (!line || this.measure(next, size) <= maxW) line = next;
+      else {
+        out.push(line);
+        line = w;
+      }
+    }
+    if (line) out.push(line);
+    if (out.length <= max) return out;
+    // the last line kept gives up whole words (or letters, for one long word) until "..." fits
+    const words = out[max - 1].split(' ');
+    const cut = () => `${words.join(' ').replace(/[.,:;]+$/, '')}...`;
+    while (words.length > 1 && this.measure(cut(), size) > maxW) words.pop();
+    while (words[0].length > 1 && this.measure(cut(), size) > maxW) words[0] = words[0].slice(0, -1);
+    return [...out.slice(0, max - 1), cut()];
+  }
+
+  // The title (BREAK · GAME n OF 3 NEXT), fan mood at next game's start, the money left (it counts down as orders go
+  // in), and the three order slots: an empty one is a dashed outline; a filled one shows its icon, label and cost, and
+  // a tap cancels it.
+  private breakTop(v: BreakView, L: BreakLayout, dt: number) {
+    const b = v.brk;
+    const s = b.season;
+    const c = this.ctx;
+    const T = L.title;
+    this.panel(T.x, T.y, T.w, T.h, C.home, 12, 5, 3);
+    const next = `GAME ${s.game + 1} OF ${SEASON.games} NEXT`;
+    let z = 22;
+    const width = (z: number) => this.measure('BREAK', z) + z * 1.1 + this.measure(next, z);
+    while (z > 14 && width(z) > T.w - 24) z--;
+    let x = T.x + T.w / 2 - width(z) / 2;
+    const cy = T.y + T.h / 2 + 1;
+    this.text('BREAK', x, cy, z, C.gold, 'left', 3);
+    x += this.measure('BREAK', z);
+    c.beginPath();
+    c.arc(x + z * 0.55, cy, z * 0.13, 0, Math.PI * 2);
+    c.fillStyle = hex(C.cream);
+    c.fill();
+    c.lineWidth = 2;
+    c.strokeStyle = INK;
+    c.stroke();
+    this.text(next, x + z * 1.1, cy, z, C.cream, 'left', 3);
+    // fan mood as next game starts
+    const M = L.mood;
+    this.panel(M.x, M.y, M.w, M.h, C.cream, 8, 4, 3);
+    const fill = s.mood >= 55 ? C.good : s.mood >= 30 ? C.gold : C.bad;
+    const innerW = Math.max(0, (M.w - 8) * (s.mood / 100));
+    if (innerW > 2) {
+      c.fillStyle = hex(fill);
+      c.fillRect(M.x + 4, M.y + 4, innerW, M.h - 8);
+      c.fillStyle = 'rgba(255,255,255,0.35)';
+      c.fillRect(M.x + 4, M.y + 4, innerW, 5);
+    }
+    this.text('FAN MOOD', M.x + 12, M.y + M.h / 2 + 1, 15, C.cream, 'left', 2.5);
+    // the money left to spend
+    const left = available(b);
+    if (this.moneyView !== v) {
+      this.moneyView = v;
+      this.shownMoney = left;
+    }
+    const diff = left - this.shownMoney;
+    const step = Math.max(Math.abs(diff) * Math.min(1, dt * 8), 3000 * dt);
+    this.shownMoney = Math.abs(diff) <= step ? left : this.shownMoney + Math.sign(diff) * step;
+    const N = L.money;
+    this.panel(N.x, N.y, N.w, N.h, C.asphalt, 8, 4, 3);
+    drawIcon(c, 'two-coins', N.x + 16, N.y + N.h / 2, 20, hex(C.gold), INK, 1.5);
+    const cash = dollars(this.shownMoney);
+    this.text(cash, N.x + N.w - 8, N.y + N.h / 2 + 1, this.fit(cash, 19, N.w - 34), this.shownMoney < 0 ? C.bad : C.gold, 'right', 2.5);
+    // the slots
+    L.slots.forEach((r, i) => {
+      this.slotRects.push(r);
+      const o = b.orders[i];
+      if (!o) {
+        c.fillStyle = 'rgba(27,26,46,0.35)';
+        this.shapePath(r.x, r.y, r.w, r.h, 8);
+        c.fill();
+        c.setLineDash([7, 5]);
+        c.lineWidth = 2.5;
+        c.strokeStyle = hex(C.cream);
+        c.stroke();
+        c.setLineDash([]);
+        return;
+      }
+      const k = this.pressedK(`slot:${i}`);
+      const sh = r.h * (1 - k * 0.12), sw = r.w * (1 + k * 0.06);
+      const sx = r.x + (r.w - sw) / 2, sy = r.y + (r.h - sh) + k * 3;
+      this.panel(sx, sy, sw, sh, C.cream, 8, 4 - k * 3, 3);
+      const label = slotLabel(b, o);
+      this.text(label, sx + sw / 2, sy + 17, this.fit(label, 16, sw - 14), C.ink, 'center', 0);
+      const cost = dollars(orderCost(b, o));
+      const look = this.orderLook(b, o);
+      const cw = this.measure(cost, 16);
+      const gx = sx + sw / 2 - (24 + cw) / 2;
+      this.kindBadge(look.spec, gx + 10, sy + sh - 17, 11, look.icon);
+      this.text(cost, gx + 24, sy + sh - 16, 16, C.away, 'left', 0);
+      // the cancel mark
+      c.beginPath();
+      c.arc(sx + sw - 3, sy + 3, 9, 0, Math.PI * 2);
+      c.fillStyle = INK;
+      c.fill();
+      c.strokeStyle = hex(C.cream);
+      c.lineWidth = 2;
+      c.beginPath();
+      c.moveTo(sx + sw - 6.5, sy - 0.5);
+      c.lineTo(sx + sw + 0.5, sy + 6.5);
+      c.moveTo(sx + sw + 0.5, sy - 0.5);
+      c.lineTo(sx + sw - 6.5, sy + 6.5);
+      c.stroke();
+    });
+  }
+
+  // A slot's icon: the stand's sign (patch), the kind trained, the hire's look, the system upgraded.
+  private orderLook(b: Break, o: Order): { spec: Spec; icon: IconName } {
+    switch (o.kind) {
+      case 'patch': {
+        const type = FACILITIES[o.facility].type;
+        return { spec: STAND_KIND[type], icon: STAND_ICON[type] };
+      }
+      case 'train': return { spec: o.xp, icon: LOOK[o.xp].icon };
+      case 'hire': {
+        const spec = primarySpecialty(b.board[o.candidate].member);
+        return { spec, icon: LOOK[spec].icon };
+      }
+      case 'upgrade': return { spec: o.system, icon: LOOK[o.system].icon };
+    }
+  }
+
+  // The bench: one token per crew member, as on game day; a staffer with a TRAIN order is dimmed and SITS OUT.
+  private breakBench(v: BreakView, L: BreakLayout) {
+    const b = v.brk;
+    const B = L.bench;
+    this.panel(B.x, B.y, B.w, B.h, C.cream, 12, 5, 3);
+    this.panel(B.x + 10, B.y - 12, 92, 24, C.home, 6, 3, 2.5);
+    this.text('STAFF', B.x + 56, B.y, 16, C.cream, 'center', 2);
+    const crew = b.season.crew;
+    const n = crew.length;
+    const pitch = Math.min((B.w - 8) / n, L.token.w + 40);
+    crew.forEach((m, i) => {
+      const r = { x: this.w / 2 + (i - (n - 1) / 2) * pitch - L.token.w / 2, y: L.token.y, w: L.token.w, h: L.token.h };
+      this.benchTokens.push(r);
+      const out = b.orders.some((o) => o.kind === 'train' && o.staff === m);
+      this.breakToken(m, r, i, out, v.panel === 'staff' && v.staff === m, pitch - 4);
+    });
+  }
+
+  private breakToken(m: StaffMember, r: Rect, i: number, out: boolean, open: boolean, labelW: number) {
+    const c = this.ctx;
+    const spec = primarySpecialty(m);
+    const k = this.pressedK(`token:${i}`);
+    const w = r.w * (1 + k * 0.12), h = r.h * (1 - k * 0.12);
+    const x = r.x + (r.w - w) / 2, y = r.y + (r.h - h);
+    const cx = r.x + r.w / 2;
+    if (open) this.panel(x - 5, y - 5, w + 10, h + 10, C.gold, 12, 0, 3);
+    this.panel(x, y, w, h, LOOK[spec].color, 10, 4, 3);
+    const ink = INK_ICON.has(spec);
+    drawIcon(c, LOOK[spec].icon, cx, y + h / 2, h * 0.66, ink ? INK : hex(C.cream), ink ? undefined : INK, 2);
+    if (out) {
+      c.fillStyle = 'rgba(27,26,46,0.55)';
+      this.shapePath(x, y, w, h, 10);
+      c.fill();
+    }
+    const lv = level(m);
+    const py = r.y + r.h + 8;
+    for (let q = 0; q < lv; q++) {
+      c.beginPath();
+      c.arc(cx + (q - (lv - 1) / 2) * 9, py, 3.2, 0, Math.PI * 2);
+      c.fillStyle = hex(C.gold);
+      c.fill();
+      c.lineWidth = 1.5;
+      c.strokeStyle = INK;
+      c.stroke();
+    }
+    this.text(this.shortLabel(m.name.toUpperCase(), labelW), cx, r.y + r.h + 22, 14, C.ink, 'center', 0);
+    if (out) this.text('SITS OUT', cx, r.y + r.h + 38, 14, C.away, 'center', 0);
+  }
+
+  // HIRE and UPGRADES: open their card, or close it when it's the one open (drawn gold while open).
+  private toggleButton(label: string, id: string, r: Rect, active: boolean) {
+    const k = this.pressedK(id);
+    const h = r.h * (1 - k * 0.15), w = r.w * (1 + k * 0.08);
+    const x = r.x + (r.w - w) / 2, y = r.y + (r.h - h) / 2 + k * 6;
+    this.panelHits.push({ ...r, id, off: null, ordered: false });
+    this.panel(x, y, w, h, active ? C.gold : C.home, 12, 6 - k * 4, 3);
+    const z = this.fit(label, 22, w - 18);
+    if (active) this.text(label, x + w / 2, y + h / 2 + 2, z, C.ink, 'center', 0);
+    else this.text(label, x + w / 2, y + h / 2 + 2, z, C.cream, 'center', 3);
+  }
+
+  // A button inside a card: squashes when tapped, grey with its refusal word under the label when it can't act, gold
+  // when `lit`, a check when its order is placed.
+  private cardButton(label: string, id: string, r: Rect, fill: number, off: string | null, ordered = false, lit = false) {
+    const k = this.pressedK(id);
+    const h = r.h * (1 - k * 0.15), w = r.w * (1 + k * 0.06);
+    const x = r.x + (r.w - w) / 2, y = r.y + (r.h - h) / 2 + k * 4;
+    this.panelHits.push({ ...r, id, off, ordered });
+    this.panel(x, y, w, h, off ? C.concrete : lit ? C.gold : fill, 10, 4 - k * 3, 3);
+    const z = this.fit(label, 20, w - (ordered ? 40 : 16));
+    if (off) {
+      this.text(label, x + w / 2, y + h / 2 - 7, Math.min(z, 18), C.asphalt, 'center', 0);
+      this.text(off, x + w / 2, y + h / 2 + 12, 14, C.away, 'center', 0);
+    } else if (lit) this.text(label, x + w / 2, y + h / 2 + 2, z, C.ink, 'center', 0);
+    else this.text(label, x + w / 2 - (ordered ? 10 : 0), y + h / 2 + 2, z, C.cream, 'center', 3);
+    if (ordered) this.checkBadge(x + w - 18, y + h / 2, 10);
+  }
+
+  // A card over the stage: cream, its title on a tab at the left of its top edge and CLOSE at the right. A card that
+  // reaches the bench (a short phone) covers all of it. Returns its left edge, top, width and height.
+  private cardFrame(title: string, need: number, L: BreakLayout) {
+    const pw = L.bench.w; // the break's column: as wide as the slots and the bench
+    const x = this.w / 2 - pw / 2;
+    const y = L.card.top;
+    const B = L.bench;
+    const over = y + need + 6 > B.y - 14;
+    const ph = over ? L.card.bottom - y : need;
+    this.cardRect = { x, y: y - 22, w: pw, h: ph + 22 };
+    this.ctx.fillStyle = 'rgba(27,26,46,0.5)'; // the stage dims under the card, and the bench with it when covered
+    this.ctx.fillRect(0, L.stage.top - 4, this.w, (over ? B.y + B.h + 8 : B.y - 14) - (L.stage.top - 4));
+    this.panel(x, y, pw, ph, C.cream, 14, 6, 3);
+    const room = pw - CARD.close - 36;
+    const z = Math.max(14, Math.min(24, this.fit(title, 24, room - 28)));
+    const tw = Math.min(room, this.measure(title, z) + 32);
+    this.panel(x + 12, y - 20, tw, 40, C.home, 8, 4, 3);
+    this.text(title, x + 12 + tw / 2, y + 1, z, C.cream);
+    const close = { x: x + pw - CARD.close - 12, y: y - 22, w: CARD.close, h: 44 };
+    this.cardButton('CLOSE', 'close', close, C.asphalt, null);
+    return { x, y, w: pw, h: ph };
+  }
+
+  // A staffer's card: level, specialty, wage, a bar per kind of experience, each quirk and its story; TRAIN (then a
+  // kind) and RELEASE (SURE? confirms within 2 s). While TRAIN's picker is open it takes the place of the bars and quirks.
+  private staffCard(v: BreakView, m: StaffMember, L: BreakLayout) {
+    const b = v.brk;
+    const c = this.ctx;
+    const pw = L.bench.w;
+    const inner = pw - 36;
+    const room = L.card.bottom - L.card.top;
+    const head = CARD.pad + 26;
+    const foot = 10 + CARD.row + 14;
+    const bars = 3 * 22 + 6;
+    const quirkText = (n: number) => m.quirks.map((q) => this.wrapLines(QUIRKS[q].story.toUpperCase(), inner, 14, n));
+    let stories = quirkText(3);
+    // each quirk: its name, its story's lines, 4 px between quirks
+    const quirksH = () => (stories.length ? stories.reduce((a, s) => a + 20 + s.length * CARD.story, 0) + 4 * (stories.length - 1) : 20);
+    const body = () => (v.picking ? 22 + 2 * CARD.row + CARD.gap : bars + quirksH());
+    for (let n = 2; n >= 0 && head + body() + foot > room; n--) stories = quirkText(n);
+    const { x, y, h: ph } = this.cardFrame(m.name.toUpperCase(), head + body() + foot, L);
+    const left = x + 18, right = x + pw - 18;
+    // level, specialty, wage
+    const lv = level(m);
+    this.pips(left + 3, y + CARD.pad + 2, lv);
+    this.text(m.specialties.length ? SPEC_TITLE[m.specialties[0]] : 'GENERALIST', left + lv * 8 + 6, y + CARD.pad + 2, 16, m.specialties.length ? C.home : C.asphalt, 'left', 0);
+    this.text(`WAGE ${dollars(wage(m))}`, right, y + CARD.pad + 2, 16, C.away, 'right', 0);
+    let top = y + head;
+    if (v.picking) {
+      const say = `${dollars(orderCost(b, { kind: 'train', staff: m, xp: 'service' }))} · SITS OUT NEXT GAME`;
+      this.text(say, x + pw / 2, top + 6, this.fit(say, 16, inner), C.away, 'center', 0);
+      const kw = (inner - 2 * CARD.gap) / 3;
+      TRAIN_KINDS.forEach((k, i) => {
+        const r = { x: left + (i % 3) * (kw + CARD.gap), y: top + 20 + Math.floor(i / 3) * (CARD.row + CARD.gap), w: kw, h: CARD.row };
+        const o: Order = { kind: 'train', staff: m, xp: k };
+        const off = this.offWord(b, o);
+        const p = this.pressedK(`kind:${k}`);
+        this.panelHits.push({ ...r, id: `kind:${k}`, off, ordered: false });
+        const hh = r.h * (1 - p * 0.15);
+        const ry = r.y + (r.h - hh) + p * 3;
+        this.panel(r.x, ry, r.w, hh, off ? C.concrete : C.seat, 8, 3 - p * 2, 2.5);
+        // the kind's icon, how far along it he is toward a specialty, and its name under them
+        this.kindBadge(k, r.x + 16, ry + 15, 10);
+        const bx = r.x + 31, bw = r.w - 39;
+        c.fillStyle = hex(C.concrete);
+        c.fillRect(bx, ry + 11, bw, 8);
+        c.fillStyle = hex(LOOK[k].color);
+        c.fillRect(bx, ry + 11, bw * Math.min(1, m.xp[k] / SPECIALTY_XP), 8);
+        c.lineWidth = 1.5;
+        c.strokeStyle = INK;
+        c.strokeRect(bx, ry + 11, bw, 8);
+        const name = off ?? k.toUpperCase(); // greyed: the reason in place of the name
+        this.text(name, r.x + r.w / 2, ry + hh - 12, this.fit(name, 16, r.w - 12), off ? C.away : C.ink, 'center', 0);
+      });
+    } else {
+      // a bar per kind of experience, two columns, each led by its kind's icon; bars run to his best kind (or a specialty's worth)
+      const most = Math.max(SPECIALTY_XP, ...XP_KINDS.map((k) => m.xp[k]));
+      const colW = (inner - 16) / 2;
+      XP_KINDS.forEach((k, i) => {
+        const bx = left + (i % 2) * (colW + 16), by = top + Math.floor(i / 2) * 22 + 10;
+        this.kindBadge(k, bx + 10, by, 10);
+        const w = colW - 26;
+        c.fillStyle = hex(C.concrete);
+        c.fillRect(bx + 26, by - 5, w, 10);
+        c.fillStyle = hex(LOOK[k].color);
+        c.fillRect(bx + 26, by - 5, w * Math.min(1, m.xp[k] / most), 10);
+        c.lineWidth = 2;
+        c.strokeStyle = INK;
+        c.strokeRect(bx + 26, by - 5, w, 10);
+      });
+      top += bars;
+      if (!m.quirks.length) this.text('NO QUIRKS YET', left, top + 10, 15, C.asphalt, 'left', 0);
+      m.quirks.forEach((q, i) => {
+        this.text(QUIRKS[q].name, left, top + 10, 16, C.away, 'left', 0);
+        stories[i].forEach((l, k) => this.text(l, left, top + 28 + k * CARD.story, 14, C.ink, 'left', 0));
+        top += 20 + stories[i].length * CARD.story + 4;
+      });
+    }
+    // TRAIN and RELEASE
+    const by = y + ph - 14 - CARD.row;
+    const bw = (inner - CARD.gap) / 2;
+    const training = b.orders.some((o) => o.kind === 'train' && o.staff === m);
+    const trainOff = training ? null : this.offWord(b, { kind: 'train', staff: m, xp: 'service' });
+    this.cardButton(training ? 'TRAINING' : 'TRAIN', 'train', { x: left, y: by, w: bw, h: CARD.row }, C.home, trainOff, training, v.picking);
+    const sure = v.sure > 0;
+    this.cardButton(sure ? 'SURE?' : 'RELEASE', 'release', { x: left + bw + CARD.gap, y: by, w: bw, h: CARD.row }, sure ? C.bad : C.away, canRelease(b, m) ? null : REFUSAL_WORD.lastActive);
+  }
+
+  // The hiring board: three candidates as cards (name and level, specialty or GENERALIST, cost, quirk and its story).
+  // Short screens give up story lines, then the stories.
+  private hireBoard(v: BreakView, L: BreakLayout) {
+    const b = v.brk;
+    const pw = L.bench.w;
+    const inner = pw - 28;
+    const room = L.card.bottom - L.card.top;
+    const story = (n: number) => b.board.map((cd) => this.wrapLines(QUIRKS[cd.member.quirks[0]].story.toUpperCase(), inner - 20, 14, n));
+    const cardH = (s: string[]) => 70 + s.length * CARD.story + (s.length ? 4 : 0);
+    const total = (ss: string[][]) => CARD.pad - 6 + ss.reduce((a, s) => a + cardH(s), 0) + 2 * CARD.gap + 14;
+    let stories = story(3);
+    for (let n = 2; n >= 0 && total(stories) > room; n--) stories = story(n);
+    const ph = total(stories);
+    const { x, y } = this.cardFrame('HIRING BOARD', ph, L);
+    let cy = y + CARD.pad - 6;
+    b.board.forEach((cd, i) => {
+      const m = cd.member;
+      const o: Order = { kind: 'hire', candidate: i };
+      const off = this.offWord(b, o);
+      const ordered = orderIndex(b, o) >= 0;
+      const r = { x: x + 14, y: cy, w: inner, h: cardH(stories[i]) };
+      this.panelHits.push({ ...r, id: `cand:${i}`, off, ordered });
+      cy += r.h + CARD.gap;
+      const k = this.pressedK(`cand:${i}`);
+      const hh = r.h * (1 - k * 0.06);
+      const ry = r.y + (r.h - hh) + k * 3;
+      this.panel(r.x, ry, r.w, hh, off ? C.concrete : C.seat, 8, 3 - k * 2, 2.5);
+      const lx = r.x + 10, rx = r.x + r.w - 10;
+      const cost = dollars(cd.cost);
+      const costW = this.measure(cost, 18);
+      const nameW = this.staffName(m, lx, ry + 15, 17, rx - lx - costW - 20 - level(m) * 8);
+      this.pips(lx + nameW + 9, ry + 15, level(m));
+      this.text(cost, rx, ry + 15, 18, off ? C.asphalt : C.home, 'right', 0);
+      this.text(titleOf(m), lx, ry + 35, 15, m.specialties.length ? C.home : C.asphalt, 'left', 0);
+      if (off) this.stamp(off, rx, ry + 35);
+      else if (ordered) this.checkBadge(rx - 11, ry + 35, 10);
+      const q = m.quirks[0];
+      this.text(QUIRKS[q].name, lx, ry + 55, 15, C.away, 'left', 0);
+      stories[i].forEach((l, n) => this.text(l, lx, ry + 73 + n * CARD.story, 14, C.ink, 'left', 0));
+    });
+  }
+
+  // Upgrades: the four systems, each with its level pips (a pending upgrade's pip in green) and the next level's cost.
+  private upgradesPanel(v: BreakView, L: BreakLayout) {
+    const b = v.brk;
+    const pw = L.bench.w;
+    const inner = pw - 28;
+    const rowH = 52;
+    const ph = CARD.pad - 6 + 4 * rowH + 3 * CARD.gap + 14;
+    const { x, y } = this.cardFrame('UPGRADES', ph, L);
+    SYSTEMS.forEach((sys, i) => {
+      const o: Order = { kind: 'upgrade', system: sys };
+      const off = this.offWord(b, o);
+      const ordered = orderIndex(b, o) >= 0;
+      const r = { x: x + 14, y: y + CARD.pad - 6 + i * (rowH + CARD.gap), w: inner, h: rowH };
+      this.panelHits.push({ ...r, id: `sys:${sys}`, off, ordered });
+      const k = this.pressedK(`sys:${sys}`);
+      const hh = r.h * (1 - k * 0.1);
+      const ry = r.y + (r.h - hh) + k * 3;
+      this.panel(r.x, ry, r.w, hh, off ? C.concrete : C.seat, 8, 3 - k * 2, 2.5);
+      this.kindBadge(sys, r.x + 26, ry + hh / 2, 16);
+      const lx = r.x + 52, rx = r.x + r.w - 10;
+      this.text(sys.toUpperCase(), lx, ry + 17, 18, off ? C.asphalt : C.ink, 'left', 0);
+      const now = b.season.infra.systems[sys];
+      const next = projectedSystem(b, sys);
+      const c = this.ctx;
+      for (let q = 0; q < 3; q++) {
+        c.beginPath();
+        c.arc(lx + 5 + q * 14, ry + 37, 5, 0, Math.PI * 2);
+        c.fillStyle = hex(q < now ? C.gold : q < next ? C.good : C.concrete);
+        c.fill();
+        c.lineWidth = 2;
+        c.strokeStyle = INK;
+        c.stroke();
+      }
+      const cost = now >= 3 ? '' : dollars(orderCost(b, o));
+      if (cost) this.text(cost, rx, ry + 17, 18, off ? C.asphalt : C.home, 'right', 0);
+      if (off) this.stamp(off, rx, ry + 37);
+      else if (ordered) this.checkBadge(rx - 11, ry + 37, 10);
+    });
   }
 
   // The season's end: a row per game played (its stars, or RELOCATED), the crew lined up with their stories, and

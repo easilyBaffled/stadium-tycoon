@@ -67,10 +67,15 @@ const same = (a: Order, o: Order): boolean => {
   }
 };
 
+/** Index of the pending order for the same candidate, stand, system or trainee as `o`, or -1. Read-only. */
+export function orderIndex(b: Break, o: Order): number {
+  return b.orders.findIndex(x => same(x, o));
+}
+
 /** Refusals in order: slots, then what is wrong with the order itself, then money. */
 export function canOrder(b: Break, o: Order): true | Refusal {
   if (b.orders.length >= ORDER_SLOTS) return 'slots';
-  if (b.orders.some(x => same(x, o))) return 'dup';
+  if (orderIndex(b, o) >= 0) return 'dup';
   const { infra, crew } = b.season;
   if (o.kind === 'upgrade' && infra.systems[o.system] >= 3) return 'maxed';
   if (o.kind === 'patch' && infra.wear[o.facility] === 'good') return 'good';
@@ -78,6 +83,18 @@ export function canOrder(b: Break, o: Order): true | Refusal {
   if (o.kind === 'train' && activeCount(b, o.staff) < 1) return 'lastActive';
   if (orderCost(b, o) > available(b)) return 'money';
   return true;
+}
+
+/** The reason worth showing when canOrder refuses, or null when the order can be placed. Read-only. With the slots full,
+ * an order already placed is 'dup', a system at Lv3 'maxed' and a good stand 'good': freeing a slot won't change those. */
+export function whyNot(b: Break, o: Order): Refusal | null {
+  const r = canOrder(b, o);
+  if (r === true) return null;
+  if (r !== 'slots') return r;
+  if (orderIndex(b, o) >= 0) return 'dup';
+  if (o.kind === 'upgrade' && b.season.infra.systems[o.system] >= 3) return 'maxed';
+  if (o.kind === 'patch' && b.season.infra.wear[o.facility] === 'good') return 'good';
+  return r;
 }
 
 export function addOrder(b: Break, o: Order): true | Refusal {
@@ -90,12 +107,18 @@ export function cancelOrder(b: Break, index: number): void {
   b.orders.splice(index, 1);
 }
 
-/** Immediate and free. Refused if he is the last staffer who would play; drops any pending order naming him. */
-export function release(b: Break, m: StaffMember): boolean {
+/** Whether release() would let him go: he is on the crew and not the last staffer who would play. Read-only. */
+export function canRelease(b: Break, m: StaffMember): boolean {
   const s = b.season;
   if (!s.crew.includes(m)) return false;
   const active = !s.sittingOut.includes(m) && !b.orders.some(o => o.kind === 'train' && o.staff === m);
-  if (active && activeCount(b) <= 1) return false;
+  return !(active && activeCount(b) <= 1);
+}
+
+/** Immediate and free. Refused if he is the last staffer who would play; drops any pending order naming him. */
+export function release(b: Break, m: StaffMember): boolean {
+  const s = b.season;
+  if (!canRelease(b, m)) return false;
   s.crew = s.crew.filter(x => x !== m);
   s.sittingOut = s.sittingOut.filter(x => x !== m);
   b.orders = b.orders.filter(o => !(o.kind === 'train' && o.staff === m));

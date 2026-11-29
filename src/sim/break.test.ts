@@ -4,7 +4,7 @@ import { newSeason, type Season } from './season.ts';
 import { COST, TRAIN_XP, BENCH_MAX, ORDER_SLOTS } from './economy.ts';
 import {
   openBreak, addOrder, cancelOrder, canOrder, release, closeBreak, spent, available, orderCost,
-  projectedWear, projectedSystem, type Break,
+  projectedWear, projectedSystem, orderIndex, canRelease, whyNot, type Break,
 } from './break.ts';
 import { makeStaff } from './staff.ts';
 
@@ -220,4 +220,59 @@ test('projected state previews the orders', () => {
   assert.equal(projectedSystem(b, 'netting'), 2);
   assert.equal(b.season.infra.systems.netting, 1);
   assert.equal(projectedSystem(b, 'taps'), 1);
+});
+
+test('orderIndex finds the pending order for a candidate, stand, system or trainee', () => {
+  const b = fresh();
+  const [a] = wornStands(b.season);
+  const dee = b.season.crew[1];
+  assert.equal(orderIndex(b, { kind: 'patch', facility: a }), -1);
+  addOrder(b, { kind: 'patch', facility: a });
+  addOrder(b, { kind: 'hire', candidate: 2 });
+  addOrder(b, { kind: 'train', staff: dee, xp: 'taps' });
+  assert.equal(orderIndex(b, { kind: 'patch', facility: a }), 0);
+  assert.equal(orderIndex(b, { kind: 'hire', candidate: 2 }), 1);
+  assert.equal(orderIndex(b, { kind: 'hire', candidate: 0 }), -1);
+  assert.equal(orderIndex(b, { kind: 'train', staff: dee, xp: 'grills' }), 2, 'a trainee matches whatever the kind');
+  assert.equal(orderIndex(b, { kind: 'upgrade', system: 'taps' }), -1);
+  cancelOrder(b, 0);
+  assert.equal(orderIndex(b, { kind: 'hire', candidate: 2 }), 0);
+  assert.equal(b.orders.length, 2, 'read-only');
+});
+
+test('canRelease says what release would do, without releasing', () => {
+  const r = fresh();
+  const [a, d, m, l] = r.season.crew;
+  assert.equal(canRelease(r, a), true);
+  assert.equal(r.season.crew.length, 4, 'read-only');
+  release(r, a);
+  assert.equal(canRelease(r, a), false, 'already gone');
+  addOrder(r, { kind: 'train', staff: d, xp: 'taps' });
+  addOrder(r, { kind: 'train', staff: m, xp: 'taps' });
+  assert.equal(canRelease(r, l), false, 'the last one who would play');
+  assert.equal(release(r, l), false);
+  assert.equal(canRelease(r, d), true, 'a trainee is not playing anyway');
+});
+
+test('whyNot: the reason worth showing, which outlasts full slots (dup, maxed, good) before FULL', () => {
+  const b = fresh();
+  const s = b.season;
+  const [a, c, d] = wornStands(s);
+  const good = s.infra.wear.findIndex(w => w === 'good');
+  s.infra.systems.grills = 3;
+  assert.equal(whyNot(b, { kind: 'patch', facility: a }), null);
+  assert.equal(whyNot(b, { kind: 'patch', facility: good }), 'good');
+  assert.equal(whyNot(b, { kind: 'upgrade', system: 'grills' }), 'maxed');
+  addOrder(b, { kind: 'patch', facility: a });
+  addOrder(b, { kind: 'patch', facility: c });
+  addOrder(b, { kind: 'hire', candidate: 0 });
+  assert.equal(canOrder(b, { kind: 'upgrade', system: 'grills' }), 'slots', 'canOrder is unchanged');
+  assert.equal(whyNot(b, { kind: 'upgrade', system: 'grills' }), 'maxed');
+  assert.equal(whyNot(b, { kind: 'patch', facility: good }), 'good');
+  assert.equal(whyNot(b, { kind: 'patch', facility: a }), 'dup');
+  assert.equal(whyNot(b, { kind: 'patch', facility: d }), 'slots');
+  assert.equal(whyNot(b, { kind: 'upgrade', system: 'taps' }), 'slots');
+  assert.equal(b.orders.length, 3, 'read-only');
+  const broke = fresh(1, 0);
+  assert.equal(whyNot(broke, { kind: 'patch', facility: a }), 'money');
 });

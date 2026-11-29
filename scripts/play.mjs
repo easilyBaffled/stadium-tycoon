@@ -1,6 +1,7 @@
 // Real-input verification with touch events. Pages 1-4 run the single-game flow (?mode=presets): pick a preset, post
 // the crew, then the drop checks (PASS/FAIL), then play the round out dragging staff onto trouble, then the
-// end-of-game checks. Page 5 plays the default flow, a three-game season, by taps (check l).
+// end-of-game checks. Page 5 plays the default flow, a three-game season, by taps (check l). Page 6 works a break by
+// taps (check m).
 // `--shots` saves @2x screenshots to /tmp/shots.
 import puppeteer from 'puppeteer-core';
 const SHOTS = process.argv.includes('--shots');
@@ -553,6 +554,221 @@ await page.goto('http://localhost:4173/?seed=5&speed=6', { waitUntil: 'load' });
     need(clean(fresh2, before2.seed), `RUN IT BACK: season #${before2.seed} -> #${fresh2?.seed}, game ${fresh2?.game}, $${fresh2?.money}, mood ${fresh2?.mood}, results ${fresh2?.results}, ${fresh2?.crew}`);
     check('(l) a season that relocates in game 1 ends at the wrap-up', ok && errs.length === errsBefore, log.join('; ') + `; pageerrors=${errs.length - errsBefore}`);
   }
+}
+await page.close();
+
+// ---- page 6: (m) the break screen by taps: a patch, a hire, a training order, a 4th order refused, a cancel and
+// refund, money that can't pay greys every order, rapid double taps act once, and KICK OFF lands the orders. The
+// break, staff card, hiring board and upgrades are read at 375x812 and 375x548 (--shots saves them). ----
+page = await browser.newPage();
+page.on('pageerror', (e) => errs.push(e.message));
+await page.setViewport(PORTRAIT);
+await page.goto('http://localhost:4173/?seed=5&speed=6', { waitUntil: 'load' });
+{
+  const SHORT = { ...PORTRAIT, height: 548 };
+  const errsBefore = errs.length;
+  const log = [];
+  let ok = true;
+  const need = (cond, what) => { if (!cond) ok = false; log.push(`${cond ? '' : 'FAIL '}${what}`); };
+  const says = async (...want) => { const t = await G(() => window.__game.hud.texts ?? []); return want.every((s) => t.includes(s)); };
+  const tapButton = async () => { const b = await G(() => window.__game.hud.button); if (b) await tap(centre(b)); return !!b; };
+  const hud = () => G(() => {
+    const h = window.__game.hud;
+    return { slots: h.slotRects, stands: h.standHits, tokens: h.benchTokens, panel: h.panelHits, button: h.button, vh: innerHeight };
+  });
+  const orders = () => G(() => (window.__game.brk?.orders ?? []).map((o) => `${o.kind}:${o.facility ?? o.candidate ?? o.system ?? `${o.staff.name}/${o.xp}`}`));
+  const avail = () => G(() => window.__game.available);
+  const byId = (list, id) => (list ?? []).find((r) => r.id === id);
+  const settled = () => sleep(400); // the 160 ms squash, then a few frames
+  // Every rect fully on screen (8 px clear of the bottom) and a real tap target.
+  const onScreen = (rs, vh) => rs.length > 0 && rs.every((r) => r.x >= 0 && r.x + r.w <= 375 && r.y >= 0 && r.y + r.h <= vh - 8 && r.h >= 44 && r.w >= 44);
+  // Read the screen at both sizes: what's tappable fits, and (--shots) a screenshot.
+  async function bothSizes(name, rects) {
+    const seen = [];
+    let fit = true;
+    for (const vp of [PORTRAIT, SHORT]) {
+      await page.setViewport(vp);
+      await sleep(400);
+      const h = await hud();
+      const rs = rects(h);
+      const f = onScreen(rs, h.vh);
+      fit = fit && f;
+      seen.push(`${vp.height}:${f ? 'fits' : 'CLIPPED'}`);
+      if (SHOTS) await page.screenshot({ path: `/tmp/shots/break-${name}-${vp.height}.png` });
+    }
+    await page.setViewport(PORTRAIT);
+    await sleep(300);
+    return { fit, seen: seen.join(' ') };
+  }
+  const tapId = async (id) => { const r = byId((await hud()).panel, id); if (r) await tap(centre(r)); return !!r; };
+  // A double tap at human speed, `gap` ms apart. Puppeteer's taps land ~500 ms apart here, or in one frame when sent
+  // together, so the two taps are dispatched in the page as touch pointer events on the HUD canvas.
+  const doubleTap = (r, gap) => G(({ x, y, gap }) => new Promise((done) => {
+    const el = document.getElementById('hud');
+    const once = () => ['pointerdown', 'pointerup'].forEach((type) => el.dispatchEvent(new PointerEvent(type, {
+      pointerId: 77, pointerType: 'touch', isPrimary: true, clientX: x, clientY: y, bubbles: true, cancelable: true,
+    })));
+    once();
+    setTimeout(() => { once(); done(); }, gap);
+  }), { ...centre(r), gap });
+
+  // ---- to the first break ----
+  await until(() => window.__game && window.__game.screen === 'intro', 15000);
+  await tapButton(); // START SEASON
+  await until(() => window.__game.screen === 'posting', 4000);
+  await tapButton(); // PLAY BALL
+  if (await until(() => window.__game.screen === 'play', 3000)) await ffwd(160);
+  await until(() => window.__game.screen === 'report', 20000);
+  const reportTrouble = await G(() => window.__game.troubleShown);
+  await tapButton(); // TO THE BREAK
+  const opened = await until(() => window.__game.screen === 'break' && !!window.__game.brk && window.__game.hud.slotRects?.length === 3, 4000);
+  if (!opened) {
+    need(false, `no break screen with three slots: screen ${await G(() => window.__game.screen)}, slotRects ${JSON.stringify(await G(() => window.__game.hud.slotRects ?? null))}`);
+  } else {
+    await sleep(600);
+    // The finished game's trouble (smoke, gulls, geysers) is gone from the break.
+    const brkTrouble = await G(() => window.__game.troubleShown);
+    need(reportTrouble > 0 && brkTrouble === 0, `trouble effects: ${reportTrouble} behind the report, ${brkTrouble} at the break`);
+    let h = await hud();
+    const fresh = (await orders()).length === 0 && h.stands.length === 12 && h.tokens.length === 4 && await says('GAME 2 OF 3 NEXT', 'KICK OFF', 'HIRE', 'UPGRADES');
+    const main = await bothSizes('main', (x) => [...x.slots, ...x.tokens, x.button, byId(x.panel, 'hire'), byId(x.panel, 'upgrades')].filter(Boolean));
+    need(fresh && main.fit, `break opens empty: 3 slots, 12 stands, 4 tokens, HIRE/UPGRADES/KICK OFF; slots, bench and buttons ${main.seen}`);
+
+    // ---- the bank under zero: every order greyed NO CASH, a tap orders nothing ----
+    await G(() => { window.__game.season.money = -500; });
+    await sleep(200);
+    h = await hud();
+    const worn = h.stands.filter((s) => s.wear !== 'good');
+    const greyStands = worn.length > 0 && worn.every((s) => s.off === 'NO CASH');
+    await tap(centre(worn[0]));
+    await settled();
+    await tapId('hire');
+    await settled();
+    h = await hud();
+    const greyCards = [0, 1, 2].every((i) => byId(h.panel, `cand:${i}`)?.off === 'NO CASH');
+    await tap(centre(byId(h.panel, 'cand:0')));
+    await settled();
+    await tapId('upgrades');
+    await settled();
+    h = await hud();
+    const greySys = ['plumbing', 'grills', 'taps', 'netting'].every((s) => byId(h.panel, `sys:${s}`)?.off === 'NO CASH');
+    await tap(centre(byId(h.panel, 'sys:plumbing')));
+    await settled();
+    const brokeOrders = (await orders()).length;
+    need(greyStands && greyCards && greySys && brokeOrders === 0 && (await avail()) === -500 && await says('NO CASH'),
+      `bank -$500: ${worn.length} worn stands, hire cards and upgrades greyed NO CASH (${greyStands}/${greyCards}/${greySys}); taps ordered ${brokeOrders}, available ${await avail()}`);
+    await tapId('upgrades'); // UPGRADES again closes the panel
+    await settled();
+
+    // ---- a patch: one order, money down by its cost ----
+    const M = 20000;
+    await G((m) => { window.__game.season.money = m; }, M);
+    await sleep(200);
+    h = await hud();
+    const stand = h.stands.find((s) => s.wear !== 'good' && !s.off);
+    await tap(centre(stand));
+    await settled();
+    const patchCost = await G((f) => window.__game.cost({ kind: 'patch', facility: f }), stand.facility);
+    let o = await orders();
+    h = await hud();
+    const badge = !!h.stands.find((s) => s.facility === stand.facility)?.ordered;
+    need(o.length === 1 && o[0] === `patch:${stand.facility}` && (await avail()) === M - patchCost && badge,
+      `patch stand ${stand.facility} (${stand.wear}): orders [${o}], available $${M} -> $${await avail()} (cost $${patchCost}), check badge ${badge}`);
+    await sleep(900); // the money counter counts down to the new amount
+    need(await says(`$${(M - patchCost).toLocaleString('en-US')}`), `money shows $${(M - patchCost).toLocaleString('en-US')}`);
+
+    // ---- HIRE: the cheapest candidate, double-tapped 250 ms apart: one hire order ----
+    await tapId('hire');
+    await settled();
+    const board = await G(() => window.__game.brk.board.map((c) => ({ name: c.member.name, cost: c.cost })));
+    const cheap = board.reduce((b, c, i) => (c.cost < board[b].cost ? i : b), 0);
+    const hireFit = await bothSizes('hire', (x) => (x.panel ?? []).filter((r) => r.id.startsWith('cand:') || r.id === 'close'));
+    h = await hud();
+    await doubleTap(byId(h.panel, `cand:${cheap}`), 250);
+    await settled();
+    o = await orders();
+    h = await hud();
+    const hireCopy = await says('GENERALIST');
+    need(o.length === 2 && o[1] === `hire:${cheap}` && (await avail()) === M - patchCost - board[cheap].cost && byId(h.panel, `cand:${cheap}`)?.ordered && hireCopy && hireFit.fit,
+      `hire ${board[cheap].name} ($${board[cheap].cost}, double-tapped 250 ms apart): orders [${o}], available $${await avail()}; board ${hireFit.seen}`);
+    await tapId('close');
+    await settled();
+
+    // ---- a staff card: TRAIN -> SERVICE ----
+    const crew = await G(() => window.__game.season.crew.map((m) => m.name));
+    const trainee = crew[1];
+    h = await hud();
+    await tap(centre(h.tokens[1]));
+    await settled();
+    const cardFit = await bothSizes('staff', (x) => (x.panel ?? []).filter((r) => ['train', 'release', 'close'].includes(r.id)));
+    const cardCopy = await says(trainee.toUpperCase(), 'TRAIN', 'RELEASE', 'CLOSE');
+    await tapId('train');
+    await settled();
+    const kinds = ['plumbing', 'grills', 'taps', 'netting', 'service'];
+    const pickFit = await bothSizes('train', (x) => (x.panel ?? []).filter((r) => r.id.startsWith('kind:')));
+    h = await hud();
+    const picker = kinds.every((k) => byId(h.panel, `kind:${k}`)) && !byId(h.panel, 'kind:cannon');
+    await tapId('kind:service');
+    await settled();
+    o = await orders();
+    const trainCost = await G((n) => window.__game.cost({ kind: 'train', staff: window.__game.season.crew.find((m) => m.name === n), xp: 'service' }), trainee);
+    need(cardCopy && picker && o.length === 3 && o[2] === `train:${trainee}/service` && (await avail()) === M - patchCost - board[cheap].cost - trainCost && cardFit.fit && pickFit.fit,
+      `${trainee}'s card (${cardFit.seen}), TRAIN picker plumbing/grills/taps/netting/service (${pickFit.seen}) -> orders [${o}], available $${await avail()}`);
+    await tapId('close');
+    await settled();
+    need(await says('SITS OUT'), `${trainee}'s token says SITS OUT`);
+
+    // ---- a 4th order is refused and greyed FULL; a tap orders nothing ----
+    h = await hud();
+    const other = h.stands.find((s) => s.wear !== 'good' && !s.ordered);
+    const standFull = other?.off === 'FULL';
+    if (other) await tap(centre(other));
+    await settled();
+    const fullPop = await says('FULL');
+    await tapId('upgrades');
+    await settled();
+    const upFit = await bothSizes('upgrades', (x) => (x.panel ?? []).filter((r) => r.id.startsWith('sys:') || r.id === 'close'));
+    h = await hud();
+    const sysFull = ['plumbing', 'grills', 'taps', 'netting'].every((s) => byId(h.panel, `sys:${s}`)?.off === 'FULL');
+    await tap(centre(byId(h.panel, 'sys:taps')));
+    await settled();
+    o = await orders();
+    const after3 = await avail();
+    need(standFull && fullPop && sysFull && o.length === 3 && after3 === M - patchCost - board[cheap].cost - trainCost && upFit.fit,
+      `4th order: stand ${other?.facility} greyed ${other?.off}, pop FULL ${fullPop}, upgrades greyed FULL ${sysFull} (${upFit.seen}); orders ${o.length}, available $${after3}`);
+    await tapId('close');
+    await settled();
+
+    // ---- slot 1, double-tapped 250 ms apart: the patch is cancelled and refunded, and the hire that slides into slot 1
+    // stays ----
+    h = await hud();
+    await doubleTap(h.slots[0], 250);
+    await settled();
+    o = await orders();
+    need(o.length === 2 && o[0] === `hire:${cheap}` && o[1] === `train:${trainee}/service` && (await avail()) === after3 + patchCost,
+      `slot 1 double-tapped 250 ms apart: orders [${o}], available $${after3} -> $${await avail()} (+$${patchCost})`);
+
+    // ---- KICK OFF, double-tapped 80 ms apart: one transition to posting, the hire on the bench, the trainee sitting out ----
+    await G(() => {
+      window.__screens = [window.__game.screen];
+      const watch = () => { const s = window.__game.screen; if (window.__screens[window.__screens.length - 1] !== s) window.__screens.push(s); requestAnimationFrame(watch); };
+      requestAnimationFrame(watch);
+    });
+    h = await hud();
+    await doubleTap(h.button, 80);
+    const posting = await until(() => window.__game.screen === 'posting', 4000);
+    const postTrouble = await G(() => window.__game.troubleShown);
+    await sleep(800);
+    const end = await G(() => ({
+      screens: window.__screens, screen: window.__game.screen, game: window.__game.season.game, brk: window.__game.brk,
+      staff: window.__game.sim.staff.map((m) => m.name), out: window.__game.season.sittingOut.map((m) => m.name),
+    }));
+    const hired = board[cheap].name;
+    need(!!posting && end.screens.join('>') === 'break>posting' && end.screen === 'posting' && end.game === 1 && end.brk === null &&
+      end.staff.includes(hired) && !end.staff.includes(trainee) && end.out.includes(trainee) && postTrouble === 0,
+      `KICK OFF double-tapped 80 ms apart: screens ${end.screens.join(' > ')}, game ${end.game + 1} posting, crew [${end.staff}], sitting out [${end.out}], trouble effects ${postTrouble}`);
+  }
+  check('(m) the break screen: orders, staff card, hiring, upgrades, refusals and double taps', ok && errs.length === errsBefore, log.join('; ') + `; pageerrors=${errs.length - errsBefore}`);
 }
 console.log('INFO pageerrors (all pages):', errs);
 console.log(`${results.filter(Boolean).length}/${results.length} checks passed`);

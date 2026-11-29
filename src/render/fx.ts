@@ -70,6 +70,22 @@ class Pool {
     this.mesh.instanceColor!.needsUpdate = true;
   }
 
+  /** Every particle gone at once. */
+  clear() {
+    this.m.makeScale(0, 0, 0);
+    for (let i = 0; i < this.n; i++) {
+      this.life[i] = 0;
+      this.mesh.setMatrixAt(i, this.m);
+    }
+    this.mesh.instanceMatrix.needsUpdate = true;
+  }
+
+  alive() {
+    let n = 0;
+    for (let i = 0; i < this.n; i++) if (this.life[i] > 0) n++;
+    return n;
+  }
+
   update(dt: number) {
     for (let i = 0; i < this.n; i++) {
       if (this.life[i] <= 0) continue;
@@ -228,7 +244,30 @@ export class Fx {
     this.burst(p.x, 10, p.z, [C.trouble, col, C.trouble], 24, 28);
   }
 
-  update(sim: Sim, t: number, dt: number, cutaway: number) {
+  /** Nothing of the last game left on the stage: no beacons, geysers, gulls, hot dogs, flames, smoke or shards. */
+  clear() {
+    for (const p of [this.shards, this.puffs, this.flames, this.notes]) p.clear();
+    for (const b of this.beacons) b.visible = false;
+    for (const c of this.columns) c.visible = false;
+    for (const g of this.gulls) g.g.visible = false;
+    for (const d of this.dogs) {
+      d.active = false;
+      d.mesh.visible = false;
+    }
+    this.acc.clear();
+    this.bigK.clear();
+    this.cannonT = 0;
+  }
+
+  /** How much trouble is on show: beacons, geyser columns, gulls and hot dogs, plus live flames and smoke. */
+  troubleShown() {
+    const shown = (os: THREE.Object3D[]) => os.filter((o) => o.visible).length;
+    return shown(this.beacons) + shown(this.columns) + shown(this.gulls.map((g) => g.g)) + shown(this.dogs.map((d) => d.mesh)) +
+      this.flames.alive() + this.puffs.alive();
+  }
+
+  /** Draws `scene.problems`: the live sim's, or none (the break's stage shows no trouble). */
+  update(scene: Pick<Sim, 'problems'>, t: number, dt: number, cutaway: number) {
     this.shards.update(dt);
     this.puffs.update(dt);
     this.flames.update(dt);
@@ -237,7 +276,7 @@ export class Fx {
     let bi = 0, ci = 0, gi = 0;
     const active = this.active;
     active.clear();
-    for (const p of sim.problems) {
+    for (const p of scene.problems) {
       active.add(p.id);
       const intensity = Math.min(1, 0.5 + p.age / 20);
       const want = p.size === 'big' ? 1 : 0;
