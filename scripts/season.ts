@@ -1,12 +1,12 @@
-// Headless season balance: 8 seeds x break strategies, game-day bot 'nearest'. Exits non-zero unless S1-S8 pass.
-import { TICK, type Sim } from '../src/sim/sim.ts';
+// Headless season balance: 8 seeds x break strategies, game-day bot 'nearest'. Exits non-zero unless S1-S9 pass.
+import { Sim, TICK } from '../src/sim/sim.ts';
 import { botAct, breakBot, ordersOnOffer, type BreakStrategy } from '../src/sim/bots.ts';
 import { newSeason, gameSim, endGame, SEASON } from '../src/sim/season.ts';
 import { openBreak, closeBreak, canOrder, orderCost, type Break } from '../src/sim/break.ts';
 import { ORDER_SLOTS } from '../src/sim/economy.ts';
 import { presetById } from '../src/sim/presets.ts';
 import { makeStaff, xpLevel, level, totalXp } from '../src/sim/staff.ts';
-import type { Wear } from '../src/sim/infra.ts';
+import { cloneInfra, type Wear } from '../src/sim/infra.ts';
 
 const STRATS: BreakStrategy[] = ['none', 'patch', 'hire', 'upgrade', 'spender'];
 const SEEDS = [1, 2, 3, 4, 5, 6, 7, 8];
@@ -44,6 +44,7 @@ interface Run {
   bank: number[]; // money after each game's wages (before the break)
   relocated: boolean;
   levels: number; specialties: number; // gained over the season, whole crew
+  grew: { lv: number; xp: number }[]; // per season-start staffer: applied levels and xp gained over the season
   banked1: number[]; // per game-1 staffer: levels banked, before cash-in
   xp1: number[]; // per game-1 staffer: xp banked during game 1
   gensSpec1: number; gens1: number; genSpecialized: boolean; // generalists: started the season (or were hired) with no specialty
@@ -54,8 +55,9 @@ interface Run {
 function season(seed: number, strat: BreakStrategy): Run {
   const s = newSeason(seed);
   const gens = s.crew.filter((m) => m.specialties.length === 0);
+  const start = s.crew.map((m) => ({ m, lv: level(m), xp: totalXp(m) }));
   const run: Run = {
-    mood: Array(GAMES).fill(0), bank: [], relocated: false, levels: 0, specialties: 0,
+    mood: Array(GAMES).fill(0), bank: [], relocated: false, levels: 0, specialties: 0, grew: [],
     banked1: [], xp1: [], gensSpec1: 0, gens1: 0, genSpecialized: false,
     probs1: 0, worn1: 0, revenue1: 0, wages1: 0, spenderBound: false,
   };
@@ -95,7 +97,19 @@ function season(seed: number, strat: BreakStrategy): Run {
     closeBreak(b);
   }
   run.genSpecialized = gens.some((m) => m.specialties.length > 0);
+  run.grew = start.map(({ m, lv, xp }) => ({ lv: level(m) - lv, xp: totalXp(m) - xp }));
   return run;
+}
+
+/** S6: the rookies, fresh, from the season's starting mood, under game `g`'s pressure; returns the end mood. */
+function pressureMood(seed: number, g: number): number {
+  const p = presetById('rookies');
+  const pr = SEASON.pressure[g];
+  const sim = new Sim(seed, {
+    crew: p.crew.map((c, i) => makeStaff(i, c)), infra: cloneInfra(p.infra), mood: SEASON.startMood, pressure: pr.trouble, crowd: pr.crowd,
+  });
+  play(sim);
+  return sim.mood;
 }
 
 /** S7: all systems Lv3, every stand good, deepBench's 6 staff, game-3 pressure and crowd. */
@@ -126,6 +140,11 @@ const banked1 = none.flatMap((r) => r.banked1);
 const rookieProbs = median(none.map((r) => r.probs1));
 const maxedProbs = median(SEEDS.map(maxedProblems));
 const g3 = (st: BreakStrategy) => mean(res[st].map((r) => r.mood[2]));
+const calm = mean(SEEDS.map((seed) => pressureMood(seed, 0)));
+const pressed = mean(SEEDS.map((seed) => pressureMood(seed, GAMES - 1)));
+// S9: per season, the busiest staffer is the one who earned the most xp
+const busiest = none.map((r) => r.grew.reduce((a, b) => (b.xp > a.xp ? b : a)).lv);
+const grown = none.flatMap((r) => r.grew.map((g) => g.lv));
 console.log(`game 1: revenue ${k(mean(none.map((r) => r.revenue1)))}, wages ${k(mean(none.map((r) => r.wages1)))} (${(100 * mean(none.map((r) => r.wages1 / r.revenue1))).toFixed(1)}%), `
   + `xp/staffer median ${median(none.flatMap((r) => r.xp1))}, banked levels ${JSON.stringify([0, 1, 2, 3, 4].map((n) => banked1.filter((b) => b === n).length))}, `
   + `stands worn ${JSON.stringify(none.map((r) => r.worn1))}`);
@@ -142,11 +161,13 @@ const checks: [string, boolean, string][] = [
   ['S4 money binds: after game 1, spender could not afford its first choice in every slot in >=6/8 seasons', s4 >= 6, of8(s4)],
   ['S5 investing pays: mean end mood of game 3 for patch and for upgrade > none', g3('patch') > g3('none') && g3('upgrade') > g3('none'),
     `${g3('patch').toFixed(1)}, ${g3('upgrade').toFixed(1)} vs ${g3('none').toFixed(1)}`],
-  ["S6 pressure bites: none's mean end mood of game 3 < game 1", g3('none') < mean(none.map((r) => r.mood[0])),
-    `${g3('none').toFixed(1)} vs ${mean(none.map((r) => r.mood[0])).toFixed(1)}`],
+  ['S6 pressure bites: same crew and game seed, game-3 pressure ends with a lower mean mood than game-1 pressure', pressed < calm,
+    `${pressed.toFixed(1)} vs ${calm.toFixed(1)}`],
   ["S7 not buyable: a maxed stadium at game-3 pressure gets >=50% of the median problems of rookies' game 1", maxedProbs >= 0.5 * rookieProbs,
     `${maxedProbs} vs ${rookieProbs}`],
   ['S8 wear: after game 1, the median number of stands that dropped a step is 2-5', worn >= 2 && worn <= 5, String(worn)],
+  ['S9 growth stays visible: over a none season, the busiest staffer gains 1-3 applied levels and the median staffer >=1',
+    median(busiest) >= 1 && median(busiest) <= 3 && median(grown) >= 1, `busiest ${JSON.stringify(busiest)}, median staffer ${median(grown)}`],
 ];
 for (const [name, ok, got] of checks) console.log(`${ok ? 'PASS' : 'FAIL'} ${name} [${got}]`);
 if (checks.some(([, ok]) => !ok)) process.exitCode = 1;
