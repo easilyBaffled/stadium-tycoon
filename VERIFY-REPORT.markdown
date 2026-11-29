@@ -93,3 +93,88 @@ One clutch in 48 nearest/specialist bot games (deepBench/specialist, the only cr
 - Slow-mo, sound and feel on a real phone are unverified.
 
 **Final review fix:** a fresh reviewer found the final card pushed its buttons off phone-browser-height screens (SAME GAME bottom at 645 on a 548-tall viewport). Fixed with `src/ui/finalLayout.ts`: the card drops its stat lines, then the crew chips, before the buttons can leave the screen. Play check (k) now measures 667/600/548/530 (6 chips at 667–548, buttons on screen at all four); 11/11 PASS; unit tests 112/112.
+
+## Mini-season (2026-11-29)
+
+Branch `mini-season`. A three-game season: season intro, game reports, a break screen with three work-order slots, a wrap-up and RUN IT BACK. Browser: headless Chrome (SwiftShader) at 375×812 @2x, touch input from Puppeteer's touchscreen. Season screens were also read at 375×548.
+
+**Gates:** `npm test` 170/170 pass; `npm run typecheck` clean; `node scripts/balance.ts` six PASS lines (the single-game rows moved slightly from the clutch section above: deepBench/specialist mood 33.4 with 2/8 clutch, shinyPipes/nearest 1/8 specialties; every gate still passes); `node scripts/season.ts` S1–S5 and S7–S9 PASS; `npm run build` OK; `node scripts/play.mjs --shots` **14/14 PASS**, no page errors.
+
+### Tuned numbers
+
+`LEVEL_XP [0, 10, 30, 60, 110]`, `SPECIALTY_XP 6`, `SECOND_SPECIALTY {level 4, xp 20}`, `TRAIN_XP 4`, `WAGE [600, 900, 1350, 1950, 2700]` per game, `WEAR_RULE.served 45`. Costs are the spec's prices ×4: generalist hire $2,400, specialist hire $10,000 (Lv2) / $16,000 (Lv3), train $3,200, patch $2,000 (worn) / $3,600 (failing), upgrade $16,000 (to Lv2) / $32,000 (to Lv3). Three order slots, bench cap 6. Game 1 revenue about $29.8k, wages $3.1k (10.6%).
+
+### Season table (`node scripts/season.ts`, seeds 1–8, rookies crew)
+
+```
+strategy  mood g1/g2/g3        reloc/8  levels  specs  bank g1/g2/g3
+none       83.9  89.3  90.4        0     8.4    4.3   31.6k  60.4k  88.6k
+patch      83.9  94.3  96.0        0     6.4    3.8   31.6k  51.7k  71.1k
+hire       83.9  97.0  97.5        0     6.8    2.8   31.6k  38.7k  44.8k
+upgrade    83.9  93.6  96.1        0     7.0    3.8   31.6k  38.5k  44.0k
+spender    83.9  95.4  95.8        0     6.6    3.3   31.6k  31.3k  29.5k
+game 1: revenue 29.8k, wages 3.1k (10.6%), xp/staffer median 9.5, banked levels [24,8,0,0,0], stands worn [5,7,5,3,5,5,3,7]
+```
+
+| Gate | Result | Value |
+|---|---|---|
+| S1 median staffer banks at most 1 level after game 1 | PASS | 0 |
+| S2 a generalist specializes during the season in >=6/8 | PASS | 8/8 |
+| S3 at most half the generalists have a specialty after game 1 in >=6/8 | PASS | 7/8 |
+| S4 money binds after game 1 in >=6/8 | PASS | 8/8 |
+| S5 investing pays (patch and upgrade end mood > none) | PASS | 96.0, 96.1 vs 90.4 |
+| S7 a maxed stadium at game-3 pressure gets >=50% of rookies' game-1 problems | PASS | 27 vs 40.5 |
+| S8 median stands dropping a step after game 1 is 2–5 | PASS | 5 |
+| S9 growth stays visible (busiest gains 1–3 levels, median >=1) | PASS | busiest 2–3, median 2 |
+| S6 pressure effect | INFO | game-3 pressure 93.5 vs game-1 pressure 89.8 mean end mood |
+
+**S6 is an INFO line, not a gate, by design.** Each fix pays mood, so extra trouble gives a fast crew more fixes and mood goes up, not down. Game-day difficulty under pressure is parked for the human playtest.
+
+### Play checks (`node scripts/play.mjs --shots`, build served by `vite preview` on 4173)
+
+- PASS (a) preset + post + PLAY BALL
+- PASS (c) drop on a post moves
+- PASS (d) release over the bench
+- PASS (b) drop on trouble assigns
+- PASS (e) target vanishes mid-drag
+- PASS (f) a second touch mid-drag is ignored
+- PASS (g) landscape: release cancels, tap ignored
+- PASS (h) the final whistle drops a held drag
+- PASS (i) SAME GAME, NEW CREW / NEXT GAME DAY
+- PASS (j) a clutch level-up plays out
+- PASS (k) final card keeps both buttons on short phones (667/600/548/530)
+- PASS (l) a full season by taps: intro, three reports (2, 2 and 3 stars; wages $3,150 each; bank matches the season each game), two breaks, KICK OFF, wrap-up with three game rows, RUN IT BACK to a clean season (new seed, game 0, $5,000, mood 62, fresh crew). Every season screen fits at 375×812 and 375×548.
+- PASS (l) a season that relocates in game 1: the vans, a RELOCATED report, no break, a one-game wrap-up, RUN IT BACK starts clean.
+- PASS (m) the break screen: 3 slots, 12 stand targets (>=44 px), bank at −$500 greys every stand, hire card and upgrade with NO CASH and a tap orders nothing, patch ($3,600), hire double-tapped 250 ms apart gives one order, train gives SITS OUT, a 4th order is refused (everything greys FULL), cancelling a slot refunds, KICK OFF double-tapped 80 ms apart acts once; Dee sits out game 2; the finished game's trouble effects are gone at the break.
+
+### Blocking checks (by hand again; no verifier agent), 375×812, intro → posting → play → report → break → posting → … → wrap-up
+
+Script: `/tmp/verify/season-check.mjs` (not committed), seed 5, `speed=2`. Game 1 was played in real time by touch (28 trouble assignments by drag, the round ended on its own at the whistle); games 2 and 3 were fast-forwarded to the whistle and their reports, break and wrap-up tapped through.
+
+| # | Check | Result | Evidence |
+|---|---|---|---|
+| a | Art matches the direction | **PASS** | Intro, mid-play, report, break and wrap-up screenshots keep the cel look: ink outlines, hard offset shadows, cut-corner panels, two-step shading. Orange `#ff7a1a` appears only on the trouble toast and trouble tags. |
+| c | No web-app chrome | **PASS** | `document.body` holds only `CANVAS#gl`, `CANVAS#hud`, `DIV#safe` on every screen; zero button/input/p/h/li elements. All season UI is canvas. |
+| e | Fits the phone viewport | **PASS** | `scrollHeight === innerHeight` (812) and `scrollWidth === innerWidth` (375) on all 12 screens probed (intro, posting 1, play, report 1, break 1, posting 2, report 2, break 2, report 3, wrap-up). Smallest tap target on the break screen 44.5 px; buttons 58 px. 375×548 covered by play checks (l), (m). |
+| h | One full round via real touch | **PASS** | Game 1 by touch: 28 drag assignments, report reached, `pageerrors: []`. |
+
+### Timed break (scripted, same rects as check (m))
+
+Break open → patch a failing stand (1 tap) → HIRE (1) → cheapest candidate (1) → CLOSE (1) → Dee's token (1) → TRAIN (1) → SERVICE (1) → KICK OFF (1) → posting. Orders at kickoff: `[patch, hire, train]`.
+
+**8 taps, 10.1 s wall time**, about 1.8 s of which is the script's own settle waits; the rest is SwiftShader frame time. There were no dead ends: every step's target was on screen and tappable, and the game-2 posting screen came up. A human reading the board would add thinking time; the design target is under a minute and nothing in the path suggests it will take longer. Whether it feels under a minute is for the human playtest.
+
+### Screenshots read
+
+`/tmp/shots/v-s-intro.png` (SEASON #5 tab, four starter cards with levels and quirks, START SEASON, how-to panel), `v-s-play-mid.png` (Q2, scorebug, mood, money, orange geyser toast and two trouble tags, STAFF bench with Big Sal RUNNING), `v-s-report1.png` (GAME 1 FINAL, 24-17, two stars, revenue $28,780, wages −$3,150, bank $30,630, four story lines, TO THE BREAK), `v-s-break1-3orders.png` (three filled slots PATCH 101 $3,600, HIRE BIG BEV $2,400, TRAIN DEE $3,200 each with an X, Dee's card open with TRAINING check, Dee marked SITS OUT, HIRE / UPGRADES / KICK OFF at the bottom), `v-s-wrapup.png` (three game rows with stars, five crew cards with stories, RUN IT BACK). From play.mjs: `season-*` and `break-*` at 812 and 548, `final-crew-*`, `clutch.png`, `t10-drag.png`. Names there agree with the checks above.
+
+### Warnings
+
+- **Real-device fps and sound are not verified** (SwiftShader, no audio headless), as in the earlier sections.
+- **`speed=6` still relocates games played by an idle crew in headless**; (l) and (m) use ffwd with mood pinned, so they prove the flow, not game-day difficulty.
+- **Game-day difficulty under season pressure is unplaytested** (S6 is INFO). A 93.5 vs 89.8 mean mood means bot crews cope with the pressure; a human may find games 2 and 3 easy or hard.
+- **The timed break is script speed**, not human speed. The question "did each break take under a minute" goes to the playtest.
+- The only console errors are 404s for the favicon from the local preview server.
+- Big Bev (the hire in the timed run) reads as the same quirk text as Lil Ricky on the wrap-up ("NARRATES EVERY REPAIR AT STADIUM VOLUME"): a cosmetic duplicate from random quirk assignment, not a bug.
+
+**VERDICT: PASS**
