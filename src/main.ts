@@ -866,12 +866,16 @@ requestAnimationFrame(frame);
 (window as unknown as { __game: unknown }).__game = {
   get sim() { return sim; },
   get screen() { return screen; },
+  /** Test-only: jump to a screen (play.mjs check n builds a rich season, then shows its wrap-up). */
+  set screen(v: Screen) { screen = v; },
   get tags() { return tags; },
   get frames() { return frames; },
   get drag() { return drag; },
   get cut() { return cut; },
   get seed() { return seed; },
   get season() { return season; },
+  /** What a fix pays, by game index (the table the sim and the posting line both read). */
+  get fixMood() { return SEASON.fixMood; },
   get report() { return report; },
   get brk() { return brk; },
   /** The break's money left to spend, and what an order would cost (null with no break open). */

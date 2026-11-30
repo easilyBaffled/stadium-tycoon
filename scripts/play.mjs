@@ -420,7 +420,7 @@ await until(() => window.__game && window.__game.screen === 'play' && ['pregame'
     const m = s.staff.find((x) => x.state === 'posted' && x.lv < 5);
     const bath = s.facilities.find((f) => f.def.type === 'bath' && f.problemId == null);
     if (!m || !bath) return null;
-    m.xp.plumbing += 30;
+    m.xp.plumbing += 400; // enough for any starter's next level (Big Sal is Lv3, and levels cost more since the eight-game retune)
     s.debugClutchRoll = 0;
     Object.defineProperty(s, 'mood', { configurable: true, get: () => 10, set: () => {} });
     const p = s.debugAddProblem('geyser', bath.def.id, 'big');
@@ -468,8 +468,8 @@ await until(() => window.__game && window.__game.screen === 'play', 15000);
 }
 await page.close();
 
-// ---- page 5: (l) a season by taps: the intro, three games each with a report (and a break after games 1-2), the
-// wrap-up and RUN IT BACK; then a season that relocates in game 1 (Review Focus 2). Every TO THE BREAK and SEASON
+// ---- page 5: (l) a season by taps: the intro, eight games each with a report (and a break after games 1-7), the
+// wrap-up and RUN IT BACK; then a season that relocates in game 2 (Review Focus 1). Every TO THE BREAK and SEASON
 // WRAP-UP is double-tapped 250 ms apart, the second tap on the next screen's button (KICK OFF, RUN IT BACK): one screen
 // change, and the new screen stays. With --shots the season screens are saved at 375x812 and 375x548. ----
 page = await browser.newPage();
@@ -530,40 +530,47 @@ await page.goto('http://localhost:4173/?seed=5&speed=6', { waitUntil: 'load' });
   if (!intro) {
     const at = await G(() => window.__game && window.__game.screen);
     check('(l) a full season: intro, reports, breaks, wrap-up, RUN IT BACK', false, `no START SEASON: screen is ${at}`);
-    check('(l) a season that relocates in game 1 ends at the wrap-up', false, 'no START SEASON');
+    check('(l) a season that relocates in game 2 ends at the wrap-up', false, 'no START SEASON');
   } else {
-    // ---- pass 1: three games ----
+    // ---- pass 1: eight games ----
     const log = [];
     let ok = true;
     const need = (cond, what) => { if (!cond) ok = false; log.push(`${cond ? '' : 'FAIL '}${what}`); };
+    const N = await G(() => window.__game.fixMood.length); // SEASON.games, read from the build
     const s0 = await seasonNow();
     const introFit = await bothSizes('intro');
-    need(await says('SEASON #5', 'THREE HOME GAMES. KEEP THE FANS.', 'START SEASON') && (await G(() => window.__game.hud.crewChips.length)) === 4 && introFit.ok,
+    need(await says('SEASON #5', 'EIGHT HOME GAMES. KEEP THE FANS.', 'START SEASON') && (await G(() => window.__game.hud.crewChips.length)) === 4 && introFit.ok,
       `intro SEASON #${s0.seed}, 4 starters, ${introFit.seen}`);
     await tapButton();
-    for (let g = 0; g < 3; g++) {
+    for (let g = 0; g < N; g++) {
       const posting = await until(() => window.__game.screen === 'posting', 4000);
-      need(!!posting && await says(`GAME ${g + 1} OF 3`), `game ${g + 1} posting says GAME ${g + 1} OF 3`);
+      await sleep(150);
+      // From game 3 the posting screen says what a small fix pays (the same table the sim pays from); games 1-2 say nothing.
+      const small = await G((g) => window.__game.fixMood[g].small, g);
+      const expect = g >= 2 ? `FANS EXPECT MORE: FIXES +${small}` : null;
+      const more = (await drawn()).filter((t) => t.includes('FANS EXPECT MORE'));
+      need(!!posting && await says(`GAME ${g + 1} OF ${N}`) && (expect ? more.length === 1 && more[0] === expect : more.length === 0),
+        `game ${g + 1} posting says GAME ${g + 1} OF ${N}, ${expect ? `"${expect}"` : 'no FANS EXPECT MORE'} (drew [${more}])`);
       await tapButton(); // PLAY BALL
       const playing = await until(() => window.__game.screen === 'play', 3000);
       if (playing) await ffwd(160); // the page's own loop plays the whistle (166 s), so endGame runs as in a real game
       const rep = await until(() => window.__game.screen === 'report' && window.__game.report, 20000);
       const s = await seasonNow();
       const res = await G((g) => window.__game.season.results[g], g);
-      const label = g < 2 ? 'TO THE BREAK' : 'SEASON WRAP-UP';
+      const label = g < N - 1 ? 'TO THE BREAK' : 'SEASON WRAP-UP';
       const copy = await says(`GAME ${g + 1} FINAL`, 'REVENUE', 'WAGES', 'BANK', label);
       const fit = rep ? await bothSizes(`report-${g + 1}`) : { ok: false, seen: '' };
       need(!!rep && rep.game === g && !rep.relocated && rep.wages === res?.wages && rep.bank === s.money && copy && fit.ok,
         `game ${g + 1} report: ${rep?.stars} stars, revenue $${rep?.revenue}, wages $${rep?.wages} (season ${res?.wages}), bank $${rep?.bank} (season ${s.money}), ` +
         `${rep?.stories.length} stories, "${label}" ${copy ? 'shown' : 'MISSING'}, ${fit.seen}`);
-      // TO THE BREAK (game 1 at 375x548, game 2 at 375x812) or SEASON WRAP-UP (game 3, 375x812), double-tapped
+      // TO THE BREAK (game 1 at 375x548, the rest at 375x812) or SEASON WRAP-UP (game 8, 375x812), double-tapped
       const vp = g === 0 ? SHORT : PORTRAIT;
       const dt = await doubleTapButton(vp);
-      if (g < 2) {
+      if (g < N - 1) {
         need(dt.on && dt.screens === 'report > break' && dt.screen === 'break' && dt.orders === 0,
           `TO THE BREAK double-tapped 250 ms apart at 375x${vp.height}, 2nd tap ${dt.second} at KICK OFF: screens ${dt.screens}, now ${dt.screen}, break orders ${dt.orders}`);
         const brk = dt.screen === 'break' && await until(() => window.__game.screen === 'break' && !!window.__game.brk, 4000);
-        need(!!brk && await says(`GAME ${g + 2} OF 3 NEXT`, 'KICK OFF'), `break before game ${g + 2}`);
+        need(!!brk && await says(`GAME ${g + 2} OF ${N} NEXT`, 'KICK OFF'), `break before game ${g + 2}`);
         if (brk) {
           await tapButton(); // KICK OFF
           const kicked = await until((n) => window.__game.screen === 'posting' && window.__game.brk === null && window.__game.season.game === n, 4000, g + 1);
@@ -571,51 +578,140 @@ await page.goto('http://localhost:4173/?seed=5&speed=6', { waitUntil: 'load' });
         }
       } else {
         const held = await seasonNow();
-        need(dt.on && dt.screens === 'report > summary' && dt.screen === 'summary' && held.seed === s.seed && held.results === 3 && held.over,
+        need(dt.on && dt.screens === 'report > summary' && dt.screen === 'summary' && held.seed === s.seed && held.results === N && held.over,
           `SEASON WRAP-UP double-tapped 250 ms apart at 375x${vp.height}, 2nd tap ${dt.second} at RUN IT BACK: screens ${dt.screens}, now ${dt.screen}, season #${s.seed} -> #${held.seed} with ${held.results} results`);
       }
     }
     const sum = await until(() => window.__game.screen === 'summary' && window.__game.hud.gameRows.length, 4000);
-    const sumCopy = await says('SEASON WRAP-UP', 'GAME 1', 'GAME 2', 'GAME 3', 'RUN IT BACK');
+    const sumCopy = await says('SEASON WRAP-UP', ...Array.from({ length: N }, (_, i) => `G${i + 1}`), 'RUN IT BACK');
     const sumFit = sum ? await bothSizes('wrapup') : { ok: false, seen: '' };
-    need(sum === 3 && sumCopy && sumFit.ok, `wrap-up: ${sum} game rows, ${sumFit.seen}`);
+    need(sum === N && sumCopy && sumFit.ok, `wrap-up: ${sum} grid cells (want ${N}), ${sumFit.seen}`);
     const before = await seasonNow();
     if (sum) await tapButton(); // RUN IT BACK (with no wrap-up up, the button there is another screen's)
     const fresh = await until(() => window.__game.screen === 'intro', 4000) && await seasonNow();
     need(clean(fresh, before.seed) && await says(`SEASON #${fresh.seed}`), `RUN IT BACK: season #${before.seed} -> #${fresh?.seed}, game ${fresh?.game}, $${fresh?.money}, mood ${fresh?.mood}, ${fresh?.crew}`);
     check('(l) a full season: intro, reports, breaks, wrap-up, RUN IT BACK', ok && errs.length === errsBefore, log.join('; ') + `; pageerrors=${errs.length - errsBefore}`);
 
-    // ---- pass 2: fan mood pinned to 0 in game 1: the vans, a RELOCATED report, no break, a one-game wrap-up ----
+    // ---- pass 2: game 1 played, then fan mood pinned to 0 in game 2: the vans, a RELOCATED report, no break, a
+    // two-cell wrap-up (G1 and RELOCATED) ----
     log.length = 0;
     ok = true;
     let sawBreak = false;
     await tapButton(); // START SEASON
     await until(() => window.__game.screen === 'posting', 4000);
     await tapButton(); // PLAY BALL
+    if (await until(() => window.__game.screen === 'play', 3000)) await ffwd(160);
+    await until(() => window.__game.screen === 'report' && window.__game.report, 20000);
+    await sleep(500);
+    await tapButton(); // TO THE BREAK
+    await until(() => window.__game.screen === 'break' && !!window.__game.brk, 4000);
+    await sleep(500);
+    await tapButton(); // KICK OFF
+    await until((n) => window.__game.screen === 'posting' && window.__game.season.game === n, 4000, 1);
+    await sleep(500);
+    await tapButton(); // PLAY BALL, game 2
     const playing = await until(() => window.__game.screen === 'play', 3000);
     if (playing) await G(() => Object.defineProperty(window.__game.sim, 'mood', { configurable: true, get: () => 0, set: () => {} }));
     const vans = await until(() => window.__game.screen === 'relocated', 5000);
     const rep = await until(() => { const g = window.__game; if (g.screen === 'break') return 'break'; return g.screen === 'report' && g.report; }, 15000);
     sawBreak = rep === 'break';
     const fit = rep && !sawBreak ? await bothSizes('report-relocated') : { ok: false, seen: '' };
-    need(!!vans && !sawBreak && rep?.relocated && rep.seasonOver && await says('GAME 1 FINAL', 'RELOCATED', 'SEASON WRAP-UP') && fit.ok,
-      `vans=${!!vans}, report relocated=${rep?.relocated} seasonOver=${rep?.seasonOver}, ${fit.seen}`);
+    need(!!vans && !sawBreak && rep?.game === 1 && rep?.relocated && rep.seasonOver && await says('GAME 2 FINAL', 'RELOCATED', 'SEASON WRAP-UP') && fit.ok,
+      `vans=${!!vans}, report game ${rep?.game + 1} relocated=${rep?.relocated} seasonOver=${rep?.seasonOver}, ${fit.seen}`);
     const s2 = await seasonNow();
     const dt = await doubleTapButton(SHORT); // SEASON WRAP-UP, double-tapped at 375x548
     const held = await seasonNow();
-    need(dt.on && dt.screens === 'report > summary' && dt.screen === 'summary' && held.seed === s2.seed && held.results === 1 && held.over,
+    need(dt.on && dt.screens === 'report > summary' && dt.screen === 'summary' && held.seed === s2.seed && held.results === 2 && held.over,
       `SEASON WRAP-UP double-tapped 250 ms apart at 375x548, 2nd tap ${dt.second} at RUN IT BACK: screens ${dt.screens}, now ${dt.screen}, season #${s2.seed} -> #${held.seed} with ${held.results} results`);
     const sum2 = await until(() => { const g = window.__game; if (g.screen === 'break') return 'break'; return g.screen === 'summary' && g.hud.gameRows.length; }, 4000);
     sawBreak = sawBreak || sum2 === 'break';
     const brk = await G(() => window.__game.brk);
-    if (SHOTS && sum2 === 1) await page.screenshot({ path: '/tmp/shots/season-wrapup-relocated-812.png' });
-    need(sum2 === 1 && brk === null && await says('RELOCATED', 'RUN IT BACK'), `wrap-up: ${sum2} game row(s), break opened=${sawBreak || brk !== null}`);
+    if (SHOTS && sum2 === 2) await page.screenshot({ path: '/tmp/shots/season-wrapup-relocated-812.png' });
+    const cellOrder = await G(() => window.__game.hud.texts.filter((t) => t === 'G1' || t === 'G2' || t === 'RELOCATED').join(','));
+    need(sum2 === 2 && brk === null && cellOrder === 'G1,RELOCATED' && !(await says('G3')) && await says('RUN IT BACK'),
+      `wrap-up: ${sum2} grid cell(s) [${cellOrder}], break opened=${sawBreak || brk !== null}`);
     const before2 = await seasonNow();
-    if (sum2 === 1) await tapButton(); // RUN IT BACK
+    if (sum2 === 2) await tapButton(); // RUN IT BACK
     const fresh2 = await until(() => window.__game.screen === 'intro', 4000) && await seasonNow();
     need(clean(fresh2, before2.seed), `RUN IT BACK: season #${before2.seed} -> #${fresh2?.seed}, game ${fresh2?.game}, $${fresh2?.money}, mood ${fresh2?.mood}, results ${fresh2?.results}, ${fresh2?.crew}`);
-    check('(l) a season that relocates in game 1 ends at the wrap-up', ok && errs.length === errsBefore, log.join('; ') + `; pageerrors=${errs.length - errsBefore}`);
+    check('(l) a season that relocates in game 2 ends at the wrap-up', ok && errs.length === errsBefore, log.join('; ') + `; pageerrors=${errs.length - errsBefore}`);
   }
+}
+await page.close();
+
+// ---- page 5b: (n) a long, rich season at 375x548 (Review Focus 2): eight results with mixed stars, a six-person crew with
+// long stories, $214,550 in the bank. The report (mid-season, then the last game) and the wrap-up keep their buttons on
+// screen and every grid cell and crew row inside the card. With --shots: report-rich-548.png, wrapup-8-548.png. ----
+page = await browser.newPage();
+page.on('pageerror', (e) => errs.push(e.message));
+await page.setViewport({ ...PORTRAIT, height: 548 });
+await page.goto('http://localhost:4173/?seed=5&speed=6', { waitUntil: 'load' });
+{
+  const errsBefore = errs.length;
+  const log = [];
+  let ok = true;
+  const need = (cond, what) => { if (!cond) ok = false; log.push(`${cond ? '' : 'FAIL '}${what}`); };
+  const says = async (...want) => { const t = await G(() => window.__game.hud.texts ?? []); return want.every((s) => t.includes(s)); };
+  const tapButton = async () => { const b = await G(() => window.__game.hud.button); if (b) await tap(centre(b)); return !!b; };
+  const geometry = () => G(() => {
+    const h = window.__game.hud, b = h.button, rows = [...(h.storyRows ?? []), ...(h.gameRows ?? []), ...(h.crewChips ?? [])];
+    return { b, rows, vh: innerHeight, cells: h.gameRows?.length ?? 0, crew: h.crewChips?.length ?? 0, stories: h.storyRows?.length ?? 0 };
+  });
+  const buttonOk = (m) => !!m.b && m.b.h >= 44 && m.b.x >= 0 && m.b.x + m.b.w <= 375 && m.b.y >= 0 && m.b.y + m.b.h <= m.vh - 8;
+  const rowsOk = (m) => m.rows.every((r) => r.x >= 0 && r.x + r.w <= 375 && r.y >= 0 && r.y + r.h <= m.b.y);
+
+  await until(() => window.__game && window.__game.screen === 'intro', 15000);
+  await tapButton(); // START SEASON
+  await until(() => window.__game.screen === 'posting', 4000);
+  await tapButton(); // PLAY BALL
+  if (await until(() => window.__game.screen === 'play', 3000)) await ffwd(160);
+  const rep = await until(() => window.__game.screen === 'report' && window.__game.report, 20000);
+  if (!rep) need(false, `no report: screen ${await G(() => window.__game.screen)}`);
+  else {
+    // Build the rich season through the debug object, the way the other checks reach their screens.
+    await G(() => {
+      const g = window.__game, s = g.season;
+      const names = ['BIG SAL', 'DEE', 'MARCO TWO-MOPS', 'LIL RICKY', 'PROFESSOR SPLASH-ZONE', 'CAPTAIN NOODLE-ARMS'];
+      while (s.crew.length < 6) s.crew.push(structuredClone(s.crew[s.crew.length - 1]));
+      s.crew.forEach((m, i) => { m.id = 100 + i; m.name = names[i]; });
+      const stars = [3, 2, 3, 1, 2, 3, 0, 2];
+      s.results = stars.map((n) => ({ stars: n, revenue: 4200, wages: 1800, endMood: 60, relocated: false }));
+      s.stories = s.crew.map((m, i) => ({
+        text: `${m.name} SAVED THE LEFT FIELD GRILL FROM A GREASE FIRE AND TWO ANGRY SEAGULLS DURING THE BIG SECOND HALF RUSH`,
+        weight: 5, staff: m.name, game: 7 - (i % 3), seq: 200 + i,
+      }));
+      s.money = 214550;
+      s.game = 7;
+      const r = g.report;
+      r.game = 7; r.stars = 3; r.revenue = 123456; r.wages = 18400; r.bank = 214550;
+      r.stories = s.stories.slice(0, 4).map((x) => x.text);
+      r.seasonOver = false;
+    });
+    await sleep(500);
+    const m1 = await geometry();
+    if (SHOTS) await page.screenshot({ path: '/tmp/shots/report-rich-548.png' });
+    need(buttonOk(m1) && rowsOk(m1) && await says('GAME 8 FINAL', '$214,550', 'TO THE BREAK'),
+      `report at 375x548: button ${JSON.stringify(m1.b)}, ${m1.stories} story rows, vh ${m1.vh}`);
+    await G(() => { window.__game.report.seasonOver = true; window.__game.season.over = true; });
+    await sleep(300);
+    const m2 = await geometry();
+    need(buttonOk(m2) && rowsOk(m2) && await says('SEASON WRAP-UP'), `last report at 375x548: button ${JSON.stringify(m2.b)}, ${m2.stories} story rows`);
+    // The wrap-up
+    await G(() => { window.__game.screen = 'summary'; });
+    await sleep(700);
+    const m3 = await geometry();
+    if (SHOTS) await page.screenshot({ path: '/tmp/shots/wrapup-8-548.png' });
+    const cells = await says(...Array.from({ length: 8 }, (_, i) => `G${i + 1}`), 'SEASON WRAP-UP', 'RUN IT BACK');
+    need(buttonOk(m3) && rowsOk(m3) && m3.cells === 8 && cells && m3.crew >= 1,
+      `wrap-up at 375x548: ${m3.cells} grid cells, ${m3.crew} of 6 crew rows kept, button ${JSON.stringify(m3.b)}, vh ${m3.vh}`);
+    // 812: the whole crew fits
+    await page.setViewport(PORTRAIT);
+    await sleep(500);
+    const m4 = await geometry();
+    if (SHOTS) await page.screenshot({ path: '/tmp/shots/wrapup-8-812.png' });
+    need(buttonOk(m4) && rowsOk(m4) && m4.cells === 8 && m4.crew === 6, `wrap-up at 375x812: ${m4.cells} grid cells, ${m4.crew} crew rows`);
+  }
+  check('(n) a long rich season: report and wrap-up keep their buttons and rows on screen at 375x548', ok && errs.length === errsBefore, log.join('; ') + `; pageerrors=${errs.length - errsBefore}`);
 }
 await page.close();
 
@@ -685,7 +781,7 @@ await page.goto('http://localhost:4173/?seed=5&speed=6', { waitUntil: 'load' });
     const brkTrouble = await G(() => window.__game.troubleShown);
     need(reportTrouble > 0 && brkTrouble === 0, `trouble effects: ${reportTrouble} behind the report, ${brkTrouble} at the break`);
     let h = await hud();
-    const fresh = (await orders()).length === 0 && h.stands.length === 12 && h.tokens.length === 4 && await says('GAME 2 OF 3 NEXT', 'KICK OFF', 'HIRE', 'UPGRADES');
+    const fresh = (await orders()).length === 0 && h.stands.length === 12 && h.tokens.length === 4 && await says('GAME 2 OF 8 NEXT', 'KICK OFF', 'HIRE', 'UPGRADES');
     // The stand targets: one for every stand that needs work, each 44x44 or bigger (onScreen), none overlapping another
     // or the slots, tokens and buttons.
     const overlap = (a, b) => a.x < b.x + b.w && b.x < a.x + a.w && a.y < b.y + b.h && b.y < a.y + a.h;
