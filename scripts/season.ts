@@ -45,7 +45,7 @@ interface Run {
   bank: number[]; // money after each game's wages (before the break)
   relocated: boolean;
   levels: number; specialties: number; // gained over the season, whole crew
-  grew: { lv: number; xp: number; breaks: number[] }[]; // per season-start staffer: applied levels and xp gained over the season; applied level after each settled game
+  grew: { start: number; lv: number; xp: number; breaks: number[] }[]; // per season-start staffer: applied levels and xp gained over the season; applied level after each settled game
   banked1: number[]; // per game-1 staffer: levels banked, before cash-in
   xp1: number[]; // per game-1 staffer: xp banked during game 1
   gensSpec1: number; gens1: number; genSpecialized: boolean; // generalists: started the season (or were hired) with no specialty
@@ -101,7 +101,7 @@ function season(seed: number, strat: BreakStrategy): Run {
     closeBreak(b);
   }
   run.genSpecialized = gens.some((m) => m.specialties.length > 0);
-  run.grew = start.map(({ m, lv, xp }, i) => ({ lv: level(m) - lv, xp: totalXp(m) - xp, breaks: afterGame[i] }));
+  run.grew = start.map(({ m, lv, xp }, i) => ({ start: lv, lv: level(m) - lv, xp: totalXp(m) - xp, breaks: afterGame[i] }));
   return run;
 }
 
@@ -152,9 +152,13 @@ const calm = mean(SEEDS.map((seed) => pressureMood(seed, 0)));
 const pressed = mean(SEEDS.map((seed) => pressureMood(seed, GAMES - 1)));
 // S9: per season, the busiest season-start staffer is the one who earned the most xp
 const busyOf = (r: Run) => r.grew.reduce((a, b) => (b.xp > a.xp ? b : a));
-const busiest = none.map((r) => busyOf(r).lv);
 // breaks before game 6 = after each of games 1-5 is settled (fewer if the season relocated sooner)
 const earlyLv5 = none.filter((r) => busyOf(r).breaks.slice(0, 5).some((lv) => lv >= 5)).length;
+// the game (1-based) on which the busiest staffer first applied Lv5, or 0 if never
+const lv5Game = (r: Run) => busyOf(r).breaks.findIndex((lv) => lv >= 5) + 1;
+const lv5ByEnd = none.filter((r) => lv5Game(r) > 0).length;
+console.log('busiest staffer per none season (seed: start Lv -> final Lv, hit Lv5 on game): '
+  + none.map((r, i) => { const b = busyOf(r); return `${SEEDS[i]}: ${b.start}->${b.start + b.lv}, ${lv5Game(r) || 'never'}`; }).join(' | '));
 const grown = none.flatMap((r) => r.grew.map((g) => g.lv));
 console.log(`game 1: revenue ${k(mean(none.map((r) => r.revenue1)))}, wages ${k(mean(none.map((r) => r.wages1)))} (${(100 * mean(none.map((r) => r.wages1 / r.revenue1))).toFixed(1)}%), `
   + `xp/staffer median ${median(none.flatMap((r) => r.xp1))}, banked levels ${JSON.stringify([0, 1, 2, 3, 4].map((n) => banked1.filter((b) => b === n).length))}, `
@@ -178,9 +182,9 @@ const checks: [string, boolean, string][] = [
   ["S7 not buyable: a maxed stadium at game-8 pressure gets >=50% of the median problems of rookies' game 1", maxedProbs >= 0.5 * rookieProbs,
     `${maxedProbs} vs ${rookieProbs}`],
   ['S8 wear: after game 1, the median number of stands that dropped a step is 2-5', worn >= 2 && worn <= 5, String(worn)],
-  ['S9 growth lasts the season: with none and nearest, the busiest staffer is below Lv5 at every break before game 6 and gains >=2 levels; the median staffer gains >=2 levels',
-    earlyLv5 === 0 && median(busiest) >= 2 && median(grown) >= 2,
-    `Lv5 early in ${earlyLv5}/8 seasons, busiest gains ${JSON.stringify(busiest)}, median staffer ${median(grown)}`],
+  ['S9 growth lasts the season: with none and nearest, the busiest staffer is below Lv5 at every break before game 6 AND reaches Lv5 by the end of game 8 in >=4/8 seasons, and the median staffer gains >=2 levels',
+    earlyLv5 === 0 && lv5ByEnd >= 4 && median(grown) >= 2,
+    `Lv5 before game 6 in ${earlyLv5}/8, by game 8 in ${lv5ByEnd}/8, median staffer gains ${median(grown)}`],
 ];
 for (const [name, ok, got] of checks) console.log(`${ok ? 'PASS' : 'FAIL'} ${name} [${got}]`);
 if (checks.some(([, ok]) => !ok)) process.exitCode = 1;
