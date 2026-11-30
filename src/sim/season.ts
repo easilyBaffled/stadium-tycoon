@@ -1,15 +1,23 @@
-// The season: three home games. Builds each game's Sim, then settles it (wages, growth, wear, mood, stories).
-import { Sim } from './sim.ts';
+// The season: eight home games. Builds each game's Sim, then settles it (wages, growth, wear, mood, stories).
+import { Sim, type FixMood } from './sim.ts';
 import { presetById } from './presets.ts';
 import { cloneInfra, wearAfterGame, type Infra } from './infra.ts';
 import { makeStaff, cashIn, wage, type StaffMember } from './staff.ts';
 import { SPEC_TITLE } from './kinds.ts';
 import { QUIRKS, QUIRK_HEADLINE } from './quirks.ts';
 
+// Fans expect more as the season wears on: what a fix pays, by game (small / big / line served).
+const FIX_MOOD: FixMood[] = [
+  { small: 3, big: 3, line: 2 }, { small: 3, big: 3, line: 2 },
+  { small: 2, big: 3, line: 2 }, { small: 2, big: 3, line: 2 }, { small: 2, big: 3, line: 2 },
+  { small: 1, big: 2, line: 1 }, { small: 1, big: 2, line: 1 }, { small: 1, big: 2, line: 1 },
+];
+
 export const SEASON = {
-  games: 3, startMoney: 5000, startMood: 62, recover: 12, recoverCap: 60,
-  pressure: [{ trouble: 1, crowd: 1 }, { trouble: 1.15, crowd: 1.1 }, { trouble: 1.3, crowd: 1.2 }],
-} as const;
+  games: 8, startMoney: 5000, startMood: 62, recover: 12, recoverCap: 60,
+  pressure: Array.from({ length: 8 }, (_, g) => ({ trouble: 1 + 0.05 * g, crowd: 1 + 0.04 * g })),
+  fixMood: FIX_MOOD,
+};
 
 export interface Story { text: string; weight: number; staff?: string; game: number; seq: number }
 export interface GameResult { stars: number; revenue: number; wages: number; endMood: number; relocated: boolean }
@@ -51,7 +59,7 @@ export function gameSim(s: Season): Sim {
   const pr = SEASON.pressure[s.game];
   return new Sim(gameSeed(s), {
     crew: s.crew.filter(m => !s.sittingOut.includes(m)),
-    infra: s.infra, mood: s.mood, pressure: pr.trouble, crowd: pr.crowd,
+    infra: s.infra, mood: s.mood, pressure: pr.trouble, crowd: pr.crowd, fixMood: SEASON.fixMood[s.game],
   });
 }
 

@@ -2,7 +2,7 @@
 // ink borders, diagonal cuts, hard offset shadows. No HTML UI.
 import { C, hex, TEAM } from '../config.ts';
 import { drawIcon, type IconName } from './icons.ts';
-import { LINE_WORK_S, type Sim, type ProblemKind, REVENUE_TARGET } from '../sim/sim.ts';
+import { LINE_WORK_S, DEFAULT_FIX_MOOD, type Sim, type ProblemKind, REVENUE_TARGET } from '../sim/sim.ts';
 import { KIND_OF, SPEC_TITLE, type Size, type System, type XpKind } from '../sim/kinds.ts';
 
 export { SPEC_TITLE };
@@ -114,7 +114,7 @@ const CARD = { pad: 30, row: 48, close: 84, gap: 8, story: 16 } as const;
 // Season card geometry. Report: card top to its first story line, and a story line's height. Wrap-up: a game row,
 // and a crew row's name line plus each of its story lines.
 const REPORT = { head: 222, line: 18 } as const;
-const WRAP = { game: 30, crew: 28, line: 17 } as const;
+const WRAP = { cell: 32, cellGap: 6, crew: 28, line: 17 } as const; // the wrap-up's star grid cell, its gap, a crew row, a story line
 
 const dollars = (n: number) => `${n < 0 ? '-' : ''}$${Math.abs(Math.round(n)).toLocaleString('en-US')}`;
 const titleOf = (m: StaffMember) => (m.specialties.length ? SPEC_TITLE[m.specialties[0]] : 'GENERALIST');
@@ -1003,6 +1003,15 @@ export class Hud {
     if (this.crewTitle) this.text(this.crewTitle, x0 + hw / 2, y0 + 45, this.fit(this.crewTitle, 15, hw - 20), C.gold, 'center', 2.5);
     this.button_('PLAY BALL', x0 + W - btnW / 2, y0 + H / 2 + Math.sin(t * 5) * 2, btnW, C.good);
     this.text('DRAG STAFF ONTO A RING', this.w / 2, y0 + H + 28, 18, C.cream, 'center', 3);
+    // Fans expect more: from game 3 a small fix pays less mood (the table the sim pays from), so say so.
+    const s = this.season;
+    const pays = s && s.game >= 2 ? SEASON.fixMood[s.game]?.small : undefined;
+    if (pays !== undefined && pays < DEFAULT_FIX_MOOD.small) {
+      const line = `FANS EXPECT MORE: FIXES +${pays}`;
+      const lw = Math.min(W, this.measure(line, 15) + 28);
+      this.panel(this.w / 2 - lw / 2, y0 + H + 40, lw, 26, C.cream, 8, 3, 2);
+      this.text(line, this.w / 2, y0 + H + 53, 15, C.ink, 'center', 0);
+    }
   }
 
   private finalScreen(sim: Sim, t: number) {
@@ -1155,7 +1164,7 @@ export class Hud {
     const ph = buttonY + 29 + 16 - py;
     this.panel(cx - pw / 2, py, pw, ph, C.cream, 14, 6, 3);
     this.tab(`SEASON #${s.seed}`, cx, py);
-    const pitch = 'THREE HOME GAMES. KEEP THE FANS.';
+    const pitch = 'EIGHT HOME GAMES. KEEP THE FANS.';
     this.text(pitch, cx, py + 38, this.fit(pitch, 19, pw - 28), C.home, 'center', 0);
     s.crew.forEach((m, i) => {
       const r = { x: cx - pw / 2 + 22 + (i % 2) * (cw + 8), y: chipsTop + Math.floor(i / 2) * (ch + 6), w: cw, h: ch };
@@ -1412,7 +1421,7 @@ export class Hud {
     return [...out.slice(0, max - 1), cut()];
   }
 
-  // The title (BREAK · GAME n OF 3 NEXT), fan mood at next game's start, the money left (it counts down as orders go
+  // The title (BREAK · GAME n OF 8 NEXT), fan mood at next game's start, the money left (it counts down as orders go
   // in), and the three order slots: an empty one is a dashed outline; a filled one shows its icon, label and cost, and
   // a tap cancels it.
   private breakTop(v: BreakView, L: BreakLayout, dt: number) {
@@ -1790,8 +1799,8 @@ export class Hud {
     });
   }
 
-  // The season's end: a row per game played (its stars, or RELOCATED), the crew lined up with their stories, and
-  // RUN IT BACK. Short screens give up crew rows from the end before the button (cardLayout).
+  // The season's end: a 2x4 grid of the games played (G<n> and its stars, or RELOCATED), the crew lined up with
+  // their stories, and RUN IT BACK. Short screens give up crew rows from the end before the button (cardLayout).
   private wrapUp() {
     const s = this.season;
     if (!s) return;
@@ -1802,20 +1811,26 @@ export class Hud {
     const left = cx - pw / 2 + 22;
     const right = cx + pw / 2 - 22;
     const crew = s.crew.map((m) => ({ m, story: this.wrap(crewStory(s, m), right - left - 20, 14) }));
-    const head = 30 + s.results.length * WRAP.game + 14;
+    const gridRows = Math.ceil(s.results.length / 2);
+    const gridH = gridRows ? gridRows * WRAP.cell + (gridRows - 1) * WRAP.cellGap : 0;
+    const head = 30 + gridH + 14;
     const L = cardLayout({
       h: this.h, top: this.safe.top + 30, safeBottom: this.safe.bottom, head, rows: crew.map((x) => WRAP.crew + x.story.lines.length * WRAP.line),
     });
     const { py } = L;
     this.panel(cx - pw / 2, py, pw, L.ph, C.cream, 14, 6, 3);
     this.tab('SEASON WRAP-UP', cx, py);
+    const cw = (right - left - 8) / 2;
     s.results.forEach((g, i) => {
-      const y = py + 30 + i * WRAP.game;
-      const mid = y + WRAP.game / 2;
-      this.gameRows.push({ x: left, y, w: right - left, h: WRAP.game });
-      this.text(`GAME ${i + 1}`, left, mid, 18, C.ink, 'left', 0);
-      if (g.relocated) this.text('RELOCATED', right, mid, 18, C.bad, 'right', 2.5);
-      else for (let k = 0; k < 3; k++) drawIcon(c, 'round-star', right - 12 - (2 - k) * 28, mid, k < g.stars ? 26 : 22, hex(k < g.stars ? C.gold : C.concrete), INK, 2);
+      const r = { x: left + (i % 2) * (cw + 8), y: py + 30 + Math.floor(i / 2) * (WRAP.cell + WRAP.cellGap), w: cw, h: WRAP.cell };
+      const mid = r.y + r.h / 2;
+      this.gameRows.push(r);
+      this.panel(r.x, r.y, r.w, r.h, g.relocated ? C.cream : C.seat, 6, 2, 2);
+      if (g.relocated) this.text('RELOCATED', r.x + r.w / 2, mid, this.fit('RELOCATED', 16, r.w - 12), C.bad, 'center', 2);
+      else {
+        this.text(`G${i + 1}`, r.x + 10, mid, 16, C.ink, 'left', 0);
+        for (let k = 0; k < 3; k++) drawIcon(c, 'round-star', r.x + r.w - 16 - (2 - k) * 22, mid, k < g.stars ? 20 : 17, hex(k < g.stars ? C.gold : C.concrete), INK, 1.5);
+      }
     });
     c.fillStyle = INK;
     c.fillRect(left, py + head - 9, right - left, 2);
