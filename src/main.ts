@@ -25,6 +25,7 @@ import { toon, addOutline, outlineUniforms, rimUniform } from './render/toon.ts'
 import { Hud, TRAIN_KINDS, type BreakHit, type BreakPanel, type BreakView, type Screen, type Tag } from './ui/hud.ts';
 import { REFUSAL_WORD, BREAK_EXT, fitStage } from './ui/breakLayout.ts';
 import { retarget, startDrag, ownsPointer, type DragState, type DropScene } from './ui/drop.ts';
+import { TapGate, viewKey, SETTLE_MS } from './ui/tapGate.ts';
 import { GameAudio } from './audio/audio.ts';
 
 // ---- debug / verification params ----
@@ -167,6 +168,9 @@ let tags: Tag[] = [];
 let posts: readonly PostScreen[] = [];
 let frames = 0;
 let switching = false; // a screen-changing tap is in flight
+const gate = new TapGate(); // a fresh screen or card takes no taps until it has settled and been drawn
+const showing = () => viewKey(screen, view);
+const tapsOpen = () => !switching && gate.open(showing(), hud.drawnFor, performance.now());
 
 // ---- layout ----
 // What the camera frames, in its view plane: the whole bowl with the scoreboard and the staff room on game day; on the
@@ -418,7 +422,7 @@ function act(key: string, fn: () => void) {
 
 // A target that just changed under the finger ignores taps for a moment, so the second tap of a slower double tap
 // can't act on what it turned into: the order that slid into a cancelled slot, SURE? on RELEASE, a toggle's undo.
-const SETTLE_MS = 400;
+// (A card opening or closing settles the whole screen: tapsOpen.)
 const changed = new Map<string, number>();
 const justChanged = (...keys: string[]) => keys.forEach((k) => changed.set(k, performance.now()));
 const unsettled = (key: string) => performance.now() - (changed.get(key) ?? -Infinity) < SETTLE_MS;
@@ -499,12 +503,14 @@ const SEASON_BUTTON = {
   summary: runItBack,
 };
 
-// Run a screen change after the button's squash, once per tap.
+// Run a screen change after the button's squash, once per tap. If it changed the screen or the break's card, its
+// settle starts now: the second tap of a double tap lands inside it and is dropped (tapsOpen).
 function later(fn: () => void) {
   switching = true;
   setTimeout(() => {
     switching = false;
     fn();
+    gate.see(showing(), performance.now());
   }, 160);
 }
 
@@ -653,6 +659,10 @@ hudCanvas.addEventListener('pointerdown', (e) => {
   const p = pointer(e);
   audio.unlock();
   if (switching || drag || landscape()) return; // one finger drags at a time; nothing under the rotate prompt
+  // A tap (a button, a card, the break's targets) waits for a fresh screen or card to settle and be drawn; a staff
+  // token's drag on game day doesn't.
+  const taps = tapsOpen();
+  if (!taps && screen !== 'posting' && screen !== 'play') return;
   if (screen === 'break') return breakTap(p);
   if (screen === 'intro' || screen === 'report' || screen === 'summary') {
     if (hud.hitButton(p.x, p.y)) {
@@ -680,13 +690,13 @@ hudCanvas.addEventListener('pointerdown', (e) => {
     }
     return;
   }
-  if (screen === 'posting' && hud.hitButton(p.x, p.y)) {
+  if (screen === 'posting' && taps && hud.hitButton(p.x, p.y)) {
     hud.pressButton(0);
     later(startGame);
     return;
   }
   if (screen !== 'play' && screen !== 'posting') return;
-  if (screen === 'play' && hud.hitMute(p.x, p.y)) {
+  if (screen === 'play' && taps && hud.hitMute(p.x, p.y)) {
     audio.toggleMute();
     return;
   }
@@ -845,6 +855,7 @@ function frame(now: number) {
 
   audio.crowd(sim.excitement, sim.mood, screen === 'play', rdt);
   renderer.render(scene, camera);
+  gate.see(showing(), performance.now()); // a screen the frame changed (the report after the whistle) settles from now
   hud.draw(sim, ready ? screen : 'loading', tags, drag, posts, animT, rdt, audio.muted);
   frames++;
   requestAnimationFrame(frame);
@@ -869,6 +880,8 @@ requestAnimationFrame(frame);
   /** How much trouble the stage shows: beacons, geysers, gulls, hot dogs, flames and smoke. */
   get troubleShown() { return fx.troubleShown(); },
   get slow() { return slowT; },
+  /** Whether a tap would act now: false during a squash, and while a fresh screen or card settles. */
+  get tapsOpen() { return tapsOpen(); },
   get props() { return trucks.filter(Boolean).length; },
   get info() { return { calls: renderer.info.render.calls, tris: renderer.info.render.triangles }; },
   postScreens: () => postMarkers.screenPositions(camera, hud.w, hud.h),

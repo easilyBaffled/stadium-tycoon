@@ -28,9 +28,42 @@ async function until(fn, ms = 10000, arg) {
 const centre = (r) => ({ x: r.x + r.w / 2, y: r.y + r.h / 2 });
 const fingerFor = (x, y) => ({ x, y: y + 70 }); // the ghost floats 70 px above the finger
 const tagBody = (t) => ({ x: t.x, y: t.y - 30 });
+// A fresh screen or card ignores taps for a moment (main.ts, tapGate). A deliberate tap waits for the page to take taps
+// again, as a person reading the new screen would; only the double taps below land inside that moment.
+const tapsOpen = () => until(() => !window.__game || window.__game.tapsOpen !== false, 3000);
 async function tap(p) {
+  await tapsOpen();
   await page.touchscreen.tap(p.x, p.y);
 }
+// A double tap at human speed, `gap` ms apart. Puppeteer's taps land ~500 ms apart here, or in one frame when sent
+// together, so the two taps are dispatched in the page as touch pointer events on the HUD canvas. The second tap lands
+// where the first did, or on `second`: a spot, or 'button' for the centre of the screen's main button as drawn when it
+// lands (where KICK OFF or RUN IT BACK is by then). Returns the screen each tap landed on, and where.
+async function doubleTap(first, gap, second = first) {
+  await tapsOpen();
+  return G(({ first, gap, second }) => new Promise((done) => {
+    const el = document.getElementById('hud');
+    const landed = [];
+    const once = (spot) => {
+      const b = window.__game.hud.button;
+      const p = spot === 'button' ? b && { x: b.x + b.w / 2, y: b.y + b.h / 2 } : spot;
+      landed.push({ screen: window.__game.screen, at: p });
+      if (p) ['pointerdown', 'pointerup'].forEach((type) => el.dispatchEvent(new PointerEvent(type, {
+        pointerId: 77, pointerType: 'touch', isPrimary: true, clientX: p.x, clientY: p.y, bubbles: true, cancelable: true,
+      })));
+    };
+    once(first);
+    setTimeout(() => { once(second); done(landed); }, gap);
+  }), { first, gap, second });
+}
+// From now on, keep every screen the page shows in window.__screens (one entry per change; the first is the current).
+const watchScreens = () => G(() => {
+  window.__screens = [window.__game.screen];
+  if (window.__watching) return;
+  window.__watching = true;
+  const watch = () => { const s = window.__game.screen; if (window.__screens.at(-1) !== s) window.__screens.push(s); requestAnimationFrame(watch); };
+  requestAnimationFrame(watch);
+});
 async function drag(from, to, { steps = 6, via, beforeEnd } = {}) {
   await page.touchscreen.touchStart(from.x, from.y);
   let at = from;
@@ -436,8 +469,9 @@ await until(() => window.__game && window.__game.screen === 'play', 15000);
 await page.close();
 
 // ---- page 5: (l) a season by taps: the intro, three games each with a report (and a break after games 1-2), the
-// wrap-up and RUN IT BACK; then a season that relocates in game 1 (Review Focus 2). With --shots the season screens
-// are saved at 375x812 and 375x548. ----
+// wrap-up and RUN IT BACK; then a season that relocates in game 1 (Review Focus 2). Every TO THE BREAK and SEASON
+// WRAP-UP is double-tapped 250 ms apart, the second tap on the next screen's button (KICK OFF, RUN IT BACK): one screen
+// change, and the new screen stays. With --shots the season screens are saved at 375x812 and 375x548. ----
 page = await browser.newPage();
 page.on('pageerror', (e) => errs.push(e.message));
 await page.setViewport(PORTRAIT);
@@ -476,6 +510,20 @@ await page.goto('http://localhost:4173/?seed=5&speed=6', { waitUntil: 'load' });
   });
   const clean = (s, seedBefore) => !!s && s.game === 0 && s.money === 5000 && s.mood === 62 && !s.over && s.results === 0 && s.seed !== seedBefore &&
     s.crew === 'Big Sal Lv3, Dee Lv1, Marco Two-Mops Lv1, Lil Ricky Lv1';
+  // The card's button double-tapped 250 ms apart at viewport `vp`, the second tap on the next screen's button as drawn
+  // when it lands; then a second to see what stuck: the screens shown, the break's orders. Back to 375x812 after.
+  async function doubleTapButton(vp) {
+    await page.setViewport(vp);
+    await sleep(400);
+    await watchScreens();
+    const [, second] = await doubleTap(centre(await G(() => window.__game.hud.button)), 250, 'button');
+    await sleep(1000);
+    const after = await G(() => ({ screens: window.__screens.join(' > '), screen: window.__game.screen, orders: window.__game.brk?.orders.length ?? null }));
+    await page.setViewport(PORTRAIT);
+    await sleep(200);
+    // `on`: the second tap did land on the next screen's button (else the case proves nothing)
+    return { ...after, on: second.screen !== 'report' && !!second.at, second: `on ${second.screen}${second.at ? '' : ' (no button)'}` };
+  }
 
   const errsBefore = errs.length;
   const intro = await until(() => window.__game && window.__game.screen === 'intro', 15000);
@@ -508,13 +556,23 @@ await page.goto('http://localhost:4173/?seed=5&speed=6', { waitUntil: 'load' });
       need(!!rep && rep.game === g && !rep.relocated && rep.wages === res?.wages && rep.bank === s.money && copy && fit.ok,
         `game ${g + 1} report: ${rep?.stars} stars, revenue $${rep?.revenue}, wages $${rep?.wages} (season ${res?.wages}), bank $${rep?.bank} (season ${s.money}), ` +
         `${rep?.stories.length} stories, "${label}" ${copy ? 'shown' : 'MISSING'}, ${fit.seen}`);
-      await tapButton();
+      // TO THE BREAK (game 1 at 375x548, game 2 at 375x812) or SEASON WRAP-UP (game 3, 375x812), double-tapped
+      const vp = g === 0 ? SHORT : PORTRAIT;
+      const dt = await doubleTapButton(vp);
       if (g < 2) {
-        const brk = await until(() => window.__game.screen === 'break' && !!window.__game.brk, 4000);
+        need(dt.on && dt.screens === 'report > break' && dt.screen === 'break' && dt.orders === 0,
+          `TO THE BREAK double-tapped 250 ms apart at 375x${vp.height}, 2nd tap ${dt.second} at KICK OFF: screens ${dt.screens}, now ${dt.screen}, break orders ${dt.orders}`);
+        const brk = dt.screen === 'break' && await until(() => window.__game.screen === 'break' && !!window.__game.brk, 4000);
         need(!!brk && await says(`GAME ${g + 2} OF 3 NEXT`, 'KICK OFF'), `break before game ${g + 2}`);
-        await tapButton(); // KICK OFF
-        const kicked = await until((n) => window.__game.screen === 'posting' && window.__game.brk === null && window.__game.season.game === n, 4000, g + 1);
-        need(!!kicked, `KICK OFF -> game ${g + 2} posting`);
+        if (brk) {
+          await tapButton(); // KICK OFF
+          const kicked = await until((n) => window.__game.screen === 'posting' && window.__game.brk === null && window.__game.season.game === n, 4000, g + 1);
+          need(!!kicked, `KICK OFF -> game ${g + 2} posting`);
+        }
+      } else {
+        const held = await seasonNow();
+        need(dt.on && dt.screens === 'report > summary' && dt.screen === 'summary' && held.seed === s.seed && held.results === 3 && held.over,
+          `SEASON WRAP-UP double-tapped 250 ms apart at 375x${vp.height}, 2nd tap ${dt.second} at RUN IT BACK: screens ${dt.screens}, now ${dt.screen}, season #${s.seed} -> #${held.seed} with ${held.results} results`);
       }
     }
     const sum = await until(() => window.__game.screen === 'summary' && window.__game.hud.gameRows.length, 4000);
@@ -522,7 +580,7 @@ await page.goto('http://localhost:4173/?seed=5&speed=6', { waitUntil: 'load' });
     const sumFit = sum ? await bothSizes('wrapup') : { ok: false, seen: '' };
     need(sum === 3 && sumCopy && sumFit.ok, `wrap-up: ${sum} game rows, ${sumFit.seen}`);
     const before = await seasonNow();
-    await tapButton(); // RUN IT BACK
+    if (sum) await tapButton(); // RUN IT BACK (with no wrap-up up, the button there is another screen's)
     const fresh = await until(() => window.__game.screen === 'intro', 4000) && await seasonNow();
     need(clean(fresh, before.seed) && await says(`SEASON #${fresh.seed}`), `RUN IT BACK: season #${before.seed} -> #${fresh?.seed}, game ${fresh?.game}, $${fresh?.money}, mood ${fresh?.mood}, ${fresh?.crew}`);
     check('(l) a full season: intro, reports, breaks, wrap-up, RUN IT BACK', ok && errs.length === errsBefore, log.join('; ') + `; pageerrors=${errs.length - errsBefore}`);
@@ -542,14 +600,18 @@ await page.goto('http://localhost:4173/?seed=5&speed=6', { waitUntil: 'load' });
     const fit = rep && !sawBreak ? await bothSizes('report-relocated') : { ok: false, seen: '' };
     need(!!vans && !sawBreak && rep?.relocated && rep.seasonOver && await says('GAME 1 FINAL', 'RELOCATED', 'SEASON WRAP-UP') && fit.ok,
       `vans=${!!vans}, report relocated=${rep?.relocated} seasonOver=${rep?.seasonOver}, ${fit.seen}`);
-    await tapButton(); // SEASON WRAP-UP
+    const s2 = await seasonNow();
+    const dt = await doubleTapButton(SHORT); // SEASON WRAP-UP, double-tapped at 375x548
+    const held = await seasonNow();
+    need(dt.on && dt.screens === 'report > summary' && dt.screen === 'summary' && held.seed === s2.seed && held.results === 1 && held.over,
+      `SEASON WRAP-UP double-tapped 250 ms apart at 375x548, 2nd tap ${dt.second} at RUN IT BACK: screens ${dt.screens}, now ${dt.screen}, season #${s2.seed} -> #${held.seed} with ${held.results} results`);
     const sum2 = await until(() => { const g = window.__game; if (g.screen === 'break') return 'break'; return g.screen === 'summary' && g.hud.gameRows.length; }, 4000);
     sawBreak = sawBreak || sum2 === 'break';
     const brk = await G(() => window.__game.brk);
     if (SHOTS && sum2 === 1) await page.screenshot({ path: '/tmp/shots/season-wrapup-relocated-812.png' });
     need(sum2 === 1 && brk === null && await says('RELOCATED', 'RUN IT BACK'), `wrap-up: ${sum2} game row(s), break opened=${sawBreak || brk !== null}`);
     const before2 = await seasonNow();
-    await tapButton(); // RUN IT BACK
+    if (sum2 === 1) await tapButton(); // RUN IT BACK
     const fresh2 = await until(() => window.__game.screen === 'intro', 4000) && await seasonNow();
     need(clean(fresh2, before2.seed), `RUN IT BACK: season #${before2.seed} -> #${fresh2?.seed}, game ${fresh2?.game}, $${fresh2?.money}, mood ${fresh2?.mood}, results ${fresh2?.results}, ${fresh2?.crew}`);
     check('(l) a season that relocates in game 1 ends at the wrap-up', ok && errs.length === errsBefore, log.join('; ') + `; pageerrors=${errs.length - errsBefore}`);
@@ -558,8 +620,9 @@ await page.goto('http://localhost:4173/?seed=5&speed=6', { waitUntil: 'load' });
 await page.close();
 
 // ---- page 6: (m) the break screen by taps: a patch, a hire, a training order, a 4th order refused, a cancel and
-// refund, money that can't pay greys every order, rapid double taps act once, and KICK OFF lands the orders. The
-// break, staff card, hiring board and upgrades are read at 375x812 and 375x548 (--shots saves them). ----
+// refund, money that can't pay greys every order, rapid double taps act once (also where a card opens or closes under
+// the finger: CLOSE over a stand, a token's name under TRAIN / RELEASE), and KICK OFF lands the orders. The break,
+// staff card, hiring board and upgrades are read at 375x812 and 375x548 (--shots saves them). ----
 page = await browser.newPage();
 page.on('pageerror', (e) => errs.push(e.message));
 await page.setViewport(PORTRAIT);
@@ -602,16 +665,7 @@ await page.goto('http://localhost:4173/?seed=5&speed=6', { waitUntil: 'load' });
     return { fit, seen: seen.join(' ') };
   }
   const tapId = async (id) => { const r = byId((await hud()).panel, id); if (r) await tap(centre(r)); return !!r; };
-  // A double tap at human speed, `gap` ms apart. Puppeteer's taps land ~500 ms apart here, or in one frame when sent
-  // together, so the two taps are dispatched in the page as touch pointer events on the HUD canvas.
-  const doubleTap = (r, gap) => G(({ x, y, gap }) => new Promise((done) => {
-    const el = document.getElementById('hud');
-    const once = () => ['pointerdown', 'pointerup'].forEach((type) => el.dispatchEvent(new PointerEvent(type, {
-      pointerId: 77, pointerType: 'touch', isPrimary: true, clientX: x, clientY: y, bubbles: true, cancelable: true,
-    })));
-    once();
-    setTimeout(() => { once(); done(); }, gap);
-  }), { ...centre(r), gap });
+  const inside = (r, p) => !!r && p.x >= r.x && p.x <= r.x + r.w && p.y >= r.y && p.y <= r.y + r.h;
 
   // ---- to the first break ----
   await until(() => window.__game && window.__game.screen === 'intro', 15000);
@@ -644,6 +698,55 @@ await page.goto('http://localhost:4173/?seed=5&speed=6', { waitUntil: 'load' });
     };
     const main = await bothSizes('main', (x) => [...x.slots, ...x.tokens, x.button, byId(x.panel, 'hire'), byId(x.panel, 'upgrades'), ...x.stands].filter(Boolean), standsFit);
     need(fresh && main.fit, `break opens empty: 3 slots, 12 stands, 4 tokens, HIRE/UPGRADES/KICK OFF; slots, bench, buttons and stand targets ${main.seen}`);
+
+    // ---- double taps 250 ms apart where a card closes or opens under the finger (sent in the page: doubleTap) ----
+    // CLOSE on a staff card, at 375x812 and 375x548, aimed where it covers a worn stand's badge if it covers one: the
+    // card closes and no stand order is placed.
+    await G(() => { window.__game.season.money = 20000; }); // enough for a stray patch to go in
+    const meet = (a, b) => {
+      const x = Math.max(a.x, b.x), y = Math.max(a.y, b.y);
+      return { x, y, w: Math.min(a.x + a.w, b.x + b.w) - x, h: Math.min(a.y + a.h, b.y + b.h) - y };
+    };
+    for (const vp of [PORTRAIT, SHORT]) {
+      await page.setViewport(vp);
+      await sleep(400);
+      h = await hud();
+      await tap(centre(h.tokens[0]));
+      await settled();
+      h = await hud();
+      const close = byId(h.panel, 'close');
+      const under = close && h.stands.find((s) => s.wear !== 'good' && !s.off && overlap(s, close));
+      if (close) await doubleTap(centre(under ? meet(close, under) : close), 250);
+      await settled();
+      const panel = await G(() => window.__game.hud.brkView?.panel);
+      const o = await orders();
+      need(!!close && panel === 'none' && o.length === 0,
+        `CLOSE double-tapped 250 ms apart at 375x${vp.height} (over stand ${under ? under.facility : 'none'}): card ${panel === 'none' ? 'closed' : panel}, orders [${o}]`);
+    }
+    // At 375x548 an open card's TRAIN / RELEASE row covers the tokens' names: a token double-tapped on its name opens
+    // its card, and the second tap neither opens TRAIN's picker nor arms SURE?.
+    await page.setViewport(SHORT);
+    await sleep(400);
+    h = await hud();
+    const names = await G(() => window.__game.season.crew.map((m) => m.name));
+    for (const i of [0, h.tokens.length - 1]) {
+      const r = h.tokens[i];
+      const spot = { x: r.x + r.w / 2, y: r.y + r.h + 22 }; // the token's name
+      await doubleTap(spot, 250);
+      await sleep(300);
+      const v = await G(() => { const v = window.__game.hud.brkView; return { panel: v.panel, staff: v.staff?.name, picking: v.picking, sure: v.sure }; });
+      const card = (await hud()).panel;
+      const on = ['train', 'release'].find((id) => inside(byId(card, id), spot)); // what the second tap landed on
+      need(v.panel === 'staff' && v.staff === names[i] && !v.picking && v.sure === 0 && !!on,
+        `token ${i} double-tapped 250 ms apart on its name at 375x548 (under ${on ? on.toUpperCase() : 'neither TRAIN nor RELEASE'}): ` +
+        `${v.panel === 'staff' ? `${v.staff}'s card` : `card ${v.panel}`}, picker ${v.picking ? 'OPEN' : 'shut'}, ${v.sure > 0 ? 'SURE? ARMED' : 'no SURE?'}`);
+      await tapId('close');
+      await settled();
+    }
+    const kept = await G(() => window.__game.season.crew.map((m) => m.name));
+    need((await orders()).length === 0 && kept.join() === names.join(), `after the double taps: orders [${await orders()}], crew [${kept}]`);
+    await page.setViewport(PORTRAIT);
+    await sleep(300);
 
     // ---- the bank under zero: every order greyed NO CASH, a tap orders nothing ----
     await G(() => { window.__game.season.money = -500; });
@@ -695,7 +798,7 @@ await page.goto('http://localhost:4173/?seed=5&speed=6', { waitUntil: 'load' });
     const cheap = board.reduce((b, c, i) => (c.cost < board[b].cost ? i : b), 0);
     const hireFit = await bothSizes('hire', (x) => (x.panel ?? []).filter((r) => r.id.startsWith('cand:') || r.id === 'close'));
     h = await hud();
-    await doubleTap(byId(h.panel, `cand:${cheap}`), 250);
+    await doubleTap(centre(byId(h.panel, `cand:${cheap}`)), 250);
     await settled();
     o = await orders();
     h = await hud();
@@ -753,20 +856,16 @@ await page.goto('http://localhost:4173/?seed=5&speed=6', { waitUntil: 'load' });
     // ---- slot 1, double-tapped 250 ms apart: the patch is cancelled and refunded, and the hire that slides into slot 1
     // stays ----
     h = await hud();
-    await doubleTap(h.slots[0], 250);
+    await doubleTap(centre(h.slots[0]), 250);
     await settled();
     o = await orders();
     need(o.length === 2 && o[0] === `hire:${cheap}` && o[1] === `train:${trainee}/service` && (await avail()) === after3 + patchCost,
       `slot 1 double-tapped 250 ms apart: orders [${o}], available $${after3} -> $${await avail()} (+$${patchCost})`);
 
     // ---- KICK OFF, double-tapped 80 ms apart: one transition to posting, the hire on the bench, the trainee sitting out ----
-    await G(() => {
-      window.__screens = [window.__game.screen];
-      const watch = () => { const s = window.__game.screen; if (window.__screens[window.__screens.length - 1] !== s) window.__screens.push(s); requestAnimationFrame(watch); };
-      requestAnimationFrame(watch);
-    });
+    await watchScreens();
     h = await hud();
-    await doubleTap(h.button, 80);
+    await doubleTap(centre(h.button), 80);
     const posting = await until(() => window.__game.screen === 'posting', 4000);
     const postTrouble = await G(() => window.__game.troubleShown);
     await sleep(800);

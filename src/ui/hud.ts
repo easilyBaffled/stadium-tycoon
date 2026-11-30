@@ -10,6 +10,7 @@ import { primarySpecialty, level, levelProgress, wage, XP_KINDS, SPECIALTY_XP, t
 import { growthBadge } from './growth.ts';
 import { finalLayout } from './finalLayout.ts';
 import { cardLayout } from './cardLayout.ts';
+import { viewKey } from './tapGate.ts';
 import {
   breakLayout, slotLabel, standPoints, standTargets, standAt, REFUSAL_WORD, type BreakLayout, type StandLayout, type StandPoint,
 } from './breakLayout.ts';
@@ -139,6 +140,9 @@ export class Hud {
   presetButtons: Rect[] = [];
   button: Rect | null = null; // PLAY BALL, NEXT GAME DAY, TRY AGAIN, START SEASON, TO THE BREAK, KICK OFF, RUN IT BACK...
   altButton: Rect | null = null; // SAME GAME, NEW CREW
+  // The view the last frame's hit rects (the buttons, the break's slots, tokens, stands and card) were drawn for
+  // (tapGate's viewKey): main matches a tap against them only while that view shows.
+  drawnFor = '';
   // What the cards drew this frame, for the play checks: one chip per staffer shown (final card, intro, wrap-up),
   // the report's story lines, the wrap-up's game rows, and every string drawn.
   crewChips: Rect[] = [];
@@ -446,6 +450,7 @@ export class Hud {
     this.benchTokens = [];
     this.panelHits = [];
     this.cardRect = null;
+    this.drawnFor = viewKey(screen, this.brkView);
     if (this.tokenCount !== sim.staff.length) this.layoutTokens(sim.staff.length);
     if (this.press) {
       this.press.t -= dt;
