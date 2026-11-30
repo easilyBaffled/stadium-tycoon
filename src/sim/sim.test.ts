@@ -1,7 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { botAct } from './bots.ts';
-import { Sim, TICK, ESCALATE_S, type SimEvent, type Phase } from './sim.ts';
+import { Sim, TICK, ESCALATE_S, DEFAULT_FIX_MOOD, fixMoodFor, type SimEvent, type Phase } from './sim.ts';
 import { postById, nearestPost, standingSpot } from './posts.ts';
 import { presetById, type Preset } from './presets.ts';
 import { dist } from './layout.ts';
@@ -660,4 +660,31 @@ test('highlights record earned quirks and the clutch', () => {
   const ev2: SimEvent[] = [];
   for (let i = 0; i < 3; i++) fixGeyser(sim2, ev2, 60);
   assert.ok(sim2.highlights.some(h => h.type === 'quirk' && h.staffId === 1 && h.quirk === 'waterproof'));
+});
+
+test('fixMoodFor picks small, big or line', () => {
+  const fm = { small: 3, big: 2, line: 1 };
+  assert.equal(fixMoodFor('geyser', 'small', fm), 3);
+  assert.equal(fixMoodFor('geyser', 'big', fm), 2);
+  assert.equal(fixMoodFor('line', 'big', fm), 1);
+});
+
+test("a fix pays the sim's fixMood", () => {
+  const run = (fixMood: { small: number; big: number; line: number }) => {
+    const sim = new Sim(1, { pressure: 0, fixMood });
+    sim.start();
+    const p = sim.debugAddProblem('geyser', 3, 'small');
+    assert.equal(sim.assign(1, p.id), true);
+    const ev: SimEvent[] = [];
+    // Hold mood at 50 (factor 1) until Dee is working the geyser, then let it run.
+    tickUntil(sim, () => { if (sim.staff[1].state === 'work') return true; sim.mood = 50; return false; }, 60, ev);
+    tickUntil(sim, () => fixedOf(ev, p.id), 60, ev);
+    return sim.mood;
+  };
+  const diff = run(DEFAULT_FIX_MOOD) - run({ small: 1, big: 1, line: 1 });
+  assert.ok(Math.abs(diff - 2) < 1e-9, `diff ${diff}`);
+});
+
+test('game 1 is unchanged by default', () => {
+  assert.deepEqual(new Sim(1, {}).fixMood, DEFAULT_FIX_MOOD);
 });

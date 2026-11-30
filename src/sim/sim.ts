@@ -22,6 +22,12 @@ export const FANS_PER_PARTY = 8;
 export const REVENUE_TARGET = 30000;
 export const TICK = 1 / 30;
 export const ESCALATE_S = 12; // small trouble left alone turns big after this long
+export interface FixMood { small: number; big: number; line: number }
+/** Mood a fix pays: game 1's table. Later season games pay less (SEASON.fixMood). */
+export const DEFAULT_FIX_MOOD: FixMood = { small: 3, big: 3, line: 2 };
+export function fixMoodFor(kind: ProblemKind, size: Size, fm: FixMood): number {
+  return kind === 'line' ? fm.line : size === 'big' ? fm.big : fm.small;
+}
 export const LINE_WORK_S = 10; // seconds on the register after clearing a line
 
 const PLAY_PHASES: readonly Phase[] = ['pregame', 'q1', 'q2', 'half', 'q3', 'q4'];
@@ -106,6 +112,7 @@ export class Sim {
   infra: Infra;
   pressure: number;
   crowd: number;
+  fixMood: FixMood;
   events: SimEvent[] = [];
   stars = 0;
   served = 0;
@@ -127,7 +134,7 @@ export class Sim {
   /** Test-only: overrides refixChance(quirks) for the Speed Demon refix roll when set. */
   debugRefixChance?: number;
 
-  constructor(seed: number, opts: { preset?: Preset; crew?: StaffMember[]; infra?: Infra; mood?: number; pressure?: number; crowd?: number } = {}) {
+  constructor(seed: number, opts: { preset?: Preset; crew?: StaffMember[]; infra?: Infra; mood?: number; pressure?: number; crowd?: number; fixMood?: FixMood } = {}) {
     this.seed = seed;
     this.r = mulberry32(seed * 7919 + 13);
     this.script = rollGameScript(seed);
@@ -142,6 +149,7 @@ export class Sim {
     this.pressure = opts.pressure ?? 1;
     this.cannonT = range(this.r, 40, 60);
     this.crowd = opts.crowd ?? 1;
+    this.fixMood = opts.fixMood ?? DEFAULT_FIX_MOOD;
     this.mood = opts.mood ?? 62;
     this.infra = cloneInfra(opts.infra ?? preset.infra);
     const people = opts.crew
@@ -692,7 +700,7 @@ export class Sim {
     this.fixedCount++;
     const kind = KIND_OF[p.kind];
     const specialist = s.specialties.includes(kind);
-    this.gain((p.kind === 'line' ? 2 : 3) + moodBonus(s.quirks));
+    this.gain(fixMoodFor(p.kind, p.size, this.fixMood) + moodBonus(s.quirks));
     if (this.phase === 'half') s.game.halfFixes++;
     s.problemId = null;
     this.events.push({ type: 'fixed', id: p.id, kind: p.kind, size: p.size, staffId: s.id, x: p.x, z: p.z, specialist });

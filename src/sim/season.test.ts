@@ -1,7 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { Sim } from './sim.ts';
-import { newSeason, gameSim, endGame, pickStories, gameSeed, type Season, type Story } from './season.ts';
+import { Sim, DEFAULT_FIX_MOOD } from './sim.ts';
+import { newSeason, gameSim, endGame, pickStories, gameSeed, SEASON, type Season, type Story } from './season.ts';
 import { bankXp, wage, SPECIALTY_XP } from './staff.ts';
 
 function playOut(sim: Sim) {
@@ -29,10 +29,22 @@ test('a new season: Sal and the rookies, $5,000, mood 62, game 1', () => {
 test('each game gets its pressure', () => {
   const s = newSeason(1);
   const a = gameSim(s);
-  s.game = 2;
+  s.game = 7;
   const c = gameSim(s);
-  assert.deepEqual([a.pressure, c.pressure, a.crowd, c.crowd], [1, 1.3, 1, 1.2]);
-  assert.equal(gameSeed(s), (1 * 31 + 2 * 7919 + 1) % 1000003);
+  const close = (x: number, y: number) => assert.ok(Math.abs(x - y) < 1e-9, `${x} vs ${y}`);
+  close(a.pressure, 1); close(c.pressure, 1.35); close(a.crowd, 1); close(c.crowd, 1.28);
+  assert.equal(gameSeed(s), (1 * 31 + 7 * 7919 + 1) % 1000003);
+});
+
+test('fans expect more: the reward table', () => {
+  assert.deepEqual(SEASON.fixMood.map(f => f.small), [3, 3, 2, 2, 2, 1, 1, 1]);
+  assert.deepEqual(SEASON.fixMood.map(f => f.big), [3, 3, 3, 3, 3, 2, 2, 2]);
+  assert.deepEqual(SEASON.fixMood.map(f => f.line), [2, 2, 2, 2, 2, 1, 1, 1]);
+  assert.deepEqual(SEASON.fixMood[0], DEFAULT_FIX_MOOD);
+  assert.deepEqual(SEASON.pressure[0], { trouble: 1, crowd: 1 });
+  const s = newSeason(1);
+  s.game = 5;
+  assert.deepEqual(gameSim(s).fixMood, SEASON.fixMood[5]);
 });
 
 test('endGame pays the whole crew and banks the revenue', () => {
@@ -79,15 +91,17 @@ test('relocation ends the season early', () => {
   assert.throws(() => gameSim(s));
 });
 
-test('three games and done', () => {
+test('eight games and done', () => {
   const s = newSeason(6);
-  for (let g = 0; g < 3; g++) {
+  for (let g = 0; g < 8; g++) {
+    if (g === 7) assert.equal(s.over, false);
     const sim = gameSim(s);
     playOut(sim);
     endGame(s, sim);
   }
   assert.ok(s.over);
-  assert.equal(s.results.length, 3);
+  assert.equal(s.results.length, 8);
+  assert.throws(() => gameSim(s));
 });
 
 test('a trained staffer sits out exactly one game and keeps everything', () => {
